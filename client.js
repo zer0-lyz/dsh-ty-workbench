@@ -12613,7 +12613,8 @@ window.__ModuleLoader__.load({
           '命令不消耗模型额度；自由提问会调用当前默认模型。所有写操作（改项目、跑导出）仍要你在界面上确认。'));
     }
 
-    const inject = ['slots', 'locale', 'layout', 'sidebarRight', 'betterSidebar'];
+    // betterSidebar is optional: requiring it prevents this panel from starting when absent.
+    const inject = ['slots', 'locale', 'layout', 'sidebarRight'];
     function apply(ctx) {
       workspacePicker = null;
       if (typeof ctx.get === 'function') { try { const s = ctx.get('uiWorkspace'); if (s && typeof s.pickDirectory === 'function') workspacePicker = s; } catch (_) {} }
@@ -12633,6 +12634,18 @@ window.__ModuleLoader__.load({
         t = ctx.locale.bind(NS);
       } catch (e) { t = () => '个人工作台'; }
       const PanelSafe = (props) => h(WbErrorBoundary, null, h(WorkbenchPage, props));
+      // Use the native session sidebar tab API; do not require the optional service
+      // for the main workbench, so the left-side entry remains available without it.
+      ctx.inject(['sidebarRightTabs'], (scope) => {
+        const id = '@zer0_y/dsh-ty-workbench/sidebar';
+        scope.effect(() => scope.sidebarRightTabs.register({
+          id, kind: 'dsh-workbench', title: () => t('panel'),
+          guide: [{ id: 'open', order: 80, title: () => t('panel') }],
+        }), 'workbench.right.type');
+        scope.effect(() => scope.slots.inject('sidebar.right.pane.tab', () => scope.slots.register({
+          name: 'sidebar.right.pane.tab', key: id,
+        }, PanelSafe)), 'workbench.right.body');
+      });
       const reg = { version: 'v-diag-1', inject: inject.slice(), slots: !!ctx.slots, locale: !!ctx.locale, betterSidebar: !!betterSidebar };
       try {
         ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS }, PanelSafe));
