@@ -102,8 +102,7 @@ def fill_workbook(workbook, output, kind, java_home, soffice, uno_jars, bridge=N
     if Path(workbook).suffix.lower() == '.xlsm':
         return {'ok': True, 'changed': [], 'skipped': [
             {'sheet': '*', 'reason': 'unsupported_format_xlsm'}]}
-    bridge = Path(bridge) if bridge else Path(
-        '/Users/lin/Library/CloudStorage/OneDrive-个人/共享/DeepSeek/个人工作台/uno_print_rows/row_bridge.py')
+    bridge = Path(bridge) if bridge else Path(__file__).resolve().parent / 'tools' / 'uno_bridge' / 'row_bridge.py'
     for exe in (Path(java_home) / 'bin' / 'java', Path(java_home) / 'bin' / 'javac',
                 Path(soffice)):
         if not exe.exists():

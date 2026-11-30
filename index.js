@@ -2321,14 +2321,9 @@ export function apply(ctx) {
   const G = globalThis;
   // 版本号写进 ~/.dsh/workbench-host-applied.json 的 rev 字段，排障时用来确认
   // 运行中的进程到底加载了哪一版宿主代码。改了宿主逻辑就往上加一。
-  const REV = 'rev71-finance-allocation'; // rev71：+ 未分配财务资料一键分配到公司夹（finance-allocation.js：持久数据校验绑定、逐级 mkdir 防符号链接、finance_multi_scan.py 多公司批量扫描）+ 公司夹归属校验（company-folder-ownership.js）+ 对话直连天源财报/底稿导入。rev70：+ 界面状态持久化（记住上次所在页签/子页/打开的项目/导出工作区参数：模式、打印格式、输出目录），存 settings.ui 与 settings.exportPrefs，localStorage+磁盘双写。rev69：+ 真实报表解析（无「行次」列、Excel 序列号日期、科目编码列、左右并排）+ python 按能力挑解释器（.xls 要 xlrd）+ AI 兜底解析（/project/finance/ai-parse，规则认不出的页交给模型读）。rev68：+ 财务报表文件夹批量导入（/project/finance/scan + finance_scan.py）。上一轮：+ 修复增删行规划阶段平方级退化：_print_bounds 把 range_boundaries 的第4个返回值(max_row)当成了 max_col，导致 _block_ok 对 3716 列调用 ws.cell 凭空造格、occupied 每行扫全部单元格；祥生明细表规划 620 秒→0.02 秒，整条链路 10分47秒→9.9秒，19 处变更与修复前一致；+ 加包名漂移自检：Loading 名与 package.json name 不一致会让宿主 nearestPackage 跳过 client bundle（侧栏消失但路由正常），apply 启动时扫各 profile 依赖并告警
-  // 自检：Loader 引用名必须与 package.json 的 name 逐字相等。
-  // 宿主的 dsh-client-modules 在 locatePkgJson → nearestPackage 里用
-  // `name === expectedPackageName` 认领包，不一致就返回 undefined → resolveMeta
-  // 返回 null → client bundle 被静默丢弃：侧栏【个人工作台】整个不出现，但
-  // 宿主路由照常注册、接口全正常，极难定位。踩过两次（b0bce42、609c425）。
-  // 这里直接扫各 profile 的依赖声明，找出「指向本插件目录、但键名与本包名不同」
-  // 的条目并告警——正是让侧栏消失的那种配置漂移。
+  const REV = 'rev72-optional-services'; // rev72：+ 客户端把 sidebarRight / betterSidebar 从硬 inject 改为可选 ctx.inject 作用域（缺服务不再让整个 apply 挂起、主面板与侧栏入口照常注册，服务迟到时再激活、卸载时回滚）+ 别名自检只做提示不再断言侧栏必消失（修复 link: 相对路径解析）；+ 发布包补齐运行时文件（vehicle-upload.js / folder-template.js / UNO 桥 / 页脚与打印脚本）。rev71：+ 未分配财务资料一键分配到公司夹（finance-allocation.js：持久数据校验绑定、逐级 mkdir 防符号链接、finance_multi_scan.py 多公司批量扫描）+ 公司夹归属校验（company-folder-ownership.js）+ 对话直连天源财报/底稿导入。rev70：+ 界面状态持久化（记住上次所在页签/子页/打开的项目/导出工作区参数：模式、打印格式、输出目录），存 settings.ui 与 settings.exportPrefs，localStorage+磁盘双写。rev69：+ 真实报表解析（无「行次」列、Excel 序列号日期、科目编码列、左右并排）+ python 按能力挑解释器（.xls 要 xlrd）+ AI 兜底解析（/project/finance/ai-parse，规则认不出的页交给模型读）。rev68：+ 财务报表文件夹批量导入（/project/finance/scan + finance_scan.py）。上一轮：+ 修复增删行规划阶段平方级退化：_print_bounds 把 range_boundaries 的第4个返回值(max_row)当成了 max_col，导致 _block_ok 对 3716 列调用 ws.cell 凭空造格、occupied 每行扫全部单元格；某项目明细表规划 620 秒→0.02 秒，整条链路 10分47秒→9.9秒，19 处变更与修复前一致；+ 加包名漂移自检：Loading 名与 package.json name 不一致会让宿主 nearestPackage 跳过 client bundle（侧栏消失但路由正常），apply 启动时扫各 profile 依赖并告警
+  // 仅提示其他 profile 的 link: 别名；不能据此断定当前客户端加载失败。
+  // 加载是否成功取决于当前生效条目、解析分支及客户端模块图；请结合实际日志验证。
   try {
     const selfDir = realpathSync(dirname(fileURLToPath(import.meta.url)));
     const selfName = JSON.parse(readFileSync(join(selfDir, 'package.json'), 'utf8')).name;
@@ -2346,14 +2341,14 @@ export function apply(ctx) {
         if (!spec.startsWith('link:')) continue;
         const target = spec.slice(5);
         let real;
-        try { real = realpathSync(target); } catch { continue; }
+        try { real = realpathSync(resolve(profilesRoot, prof.name, target)); } catch { continue; }
         if (real === selfDir) stray.push(prof.name + ' → 「' + key + '」');
       }
     }
     if (stray.length) {
-      console.warn('[workbench] 以下 profile 用别名指向本插件，但别名与 package.json 的 name「' + selfName
-        + '」不一致，宿主会跳过 client bundle，侧栏【个人工作台】将不显示：' + stray.join('；')
-        + '。请把这些 profile 的 cordis.patch.yml、package.json(dependencies/bundles) 改成「' + selfName + '」。');
+      console.warn('[workbench] 检测到 profile 的 link 依赖别名与本包名「' + selfName
+        + '」不同：' + stray.join('；')
+        + '。此项未确认是否为当前启用的加载条目；请检查客户端模块加载日志及实际注册状态。');
     }
   } catch { /* 自检失败不阻断插件加载 */ }
   // 路由归属表：path -> 「注册它的那个 apply() 实例」的 token。

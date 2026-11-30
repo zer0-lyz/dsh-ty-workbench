@@ -12613,38 +12613,79 @@ window.__ModuleLoader__.load({
           '命令不消耗模型额度；自由提问会调用当前默认模型。所有写操作（改项目、跑导出）仍要你在界面上确认。'));
     }
 
-    const inject = ['slots', 'locale', 'layout', 'sidebarRight', 'betterSidebar'];
+    const inject = ['slots', 'locale', 'layout'];
     function apply(ctx) {
       workspacePicker = null;
       if (typeof ctx.get === 'function') { try { const s = ctx.get('uiWorkspace'); if (s && typeof s.pickDirectory === 'function') workspacePicker = s; } catch (_) {} }
-      rightBar = (ctx.sidebarRight && typeof ctx.sidebarRight.openTab === 'function') ? ctx.sidebarRight : null;
-      if (!rightBar && typeof ctx.get === 'function') { try { const s = ctx.get('sidebarRight'); if (s && typeof s.openTab === 'function') rightBar = s; } catch (err) {} }
-      // 右侧栏精简工作台页签：依赖 better-sidebar 的 registerTab 扩展点（本机已启用）。
-      let betterSidebar = null;
-      try { betterSidebar = ctx.betterSidebar || (typeof ctx.get === 'function' ? ctx.get('betterSidebar') : null); } catch (_) {}
-      if (betterSidebar && typeof betterSidebar.registerTab === 'function') {
-        ctx.effect(() => betterSidebar.registerTab({ id: 'workbench:lite', title: '工作台', component: () => h(TyLitePanel) }));
-        // 完整工作台：store 是模块级单例（订阅广播），主区与右侧栏双实例自动同步。
-        ctx.effect(() => betterSidebar.registerTab({ id: 'workbench:full', title: '工作台·完整', component: () => h(WorkbenchPage) }));
+      rightBar = null;
+      // Separate dependency scopes allow the main panel to load without either
+      // sidebar service and let Cordis activate them if they arrive later.
+      const optionalStatus = { sidebarRight: 'waiting', betterSidebar: 'waiting' };
+      function optional(name, setup) {
+        try {
+          ctx.inject([name], child => {
+            try { setup(child); } catch (err) {
+              optionalStatus[name] = 'error: ' + String((err && err.message) || err);
+              wbDiag({ optionalServices: { ...optionalStatus } });
+            }
+          });
+        } catch (err) {
+          optionalStatus[name] = 'error: ' + String((err && err.message) || err);
+        }
       }
+      optional('sidebarRight', child => {
+        const service = child.sidebarRight;
+        if (!service || typeof service.openTab !== 'function') throw new Error('openTab unavailable');
+        child.effect(() => {
+          rightBar = service;
+          optionalStatus.sidebarRight = 'available';
+          wbDiag({ optionalServices: { ...optionalStatus } });
+          return () => { if (rightBar === service) rightBar = null; optionalStatus.sidebarRight = 'waiting'; wbDiag({ optionalServices: { ...optionalStatus } }); };
+        });
+      });
+      optional('betterSidebar', child => {
+        const service = child.betterSidebar;
+        if (!service || typeof service.registerTab !== 'function') throw new Error('registerTab unavailable');
+        child.effect(() => {
+          const disposers = [];
+          try {
+            disposers.push(service.registerTab({ id: 'workbench:lite', title: '工作台', component: () => h(TyLitePanel) }));
+            disposers.push(service.registerTab({ id: 'workbench:full', title: '工作台·完整', component: () => h(WorkbenchPage) }));
+          } catch (err) { for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose(); throw err; }
+          optionalStatus.betterSidebar = 'registered';
+          wbDiag({ optionalServices: { ...optionalStatus } });
+          return () => { for (const dispose of disposers.reverse()) if (typeof dispose === 'function') dispose(); optionalStatus.betterSidebar = 'waiting'; wbDiag({ optionalServices: { ...optionalStatus } }); };
+        });
+      });
       let t = () => '个人工作台';
       try {
         ctx.effect(() => ctx.locale.register(NS, { zh: { panel: '个人工作台' }, en: { panel: 'Personal Workbench' } }));
         t = ctx.locale.bind(NS);
       } catch (e) { t = () => '个人工作台'; }
       const PanelSafe = (props) => h(WbErrorBoundary, null, h(WorkbenchPage, props));
-      const reg = { version: 'v-diag-1', inject: inject.slice(), slots: !!ctx.slots, locale: !!ctx.locale, betterSidebar: !!betterSidebar };
-      try {
-        ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS }, PanelSafe));
-        reg.main = 'ok';
-      } catch (err) { reg.main = 'ERR ' + String((err && err.message) || err); }
-      try {
-        ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
-          name: 'sidebar.panellist', id: PANEL_ID, order: 80, label: () => t('panel'), locale: NS,
-        }, WorkbenchIcon));
-        reg.sidebar = 'ok';
-      } catch (err) { reg.sidebar = 'ERR ' + String((err && err.message) || err); }
-      wbDiag({ apply: reg });
+      const reg = { version: 'v-diag-2', inject: inject.slice(), slots: !!ctx.slots, locale: !!ctx.locale, optionalServices: { ...optionalStatus } };
+      function registerSlot(field, name, options, component) {
+        reg[field] = 'scheduled';
+        wbDiag({ apply: { ...reg } });
+        try {
+          ctx.slots.inject(name, () => {
+            try {
+              const dispose = ctx.slots.register(options, component);
+              reg[field] = 'registered';
+              wbDiag({ apply: { ...reg } });
+              return dispose;
+            } catch (err) {
+              reg[field] = 'error: ' + String((err && err.message) || err);
+              wbDiag({ apply: { ...reg } });
+            }
+          });
+        } catch (err) { reg[field] = 'error: ' + String((err && err.message) || err); wbDiag({ apply: { ...reg } }); }
+      }
+      registerSlot('main', 'main', { name: 'main', key: PANEL_ID, locale: NS }, PanelSafe);
+      registerSlot('sidebar', 'sidebar.panellist', {
+        name: 'sidebar.panellist', id: PANEL_ID, order: 80, label: () => t('panel'), locale: NS,
+      }, WorkbenchIcon);
+      wbDiag({ apply: { ...reg }, optionalServices: { ...optionalStatus } });
       // 全局错误兜底：真机里最头疼的是「面板没了但没有任何提示」。
       // 这里把首个未捕获异常写进 diag，用户只要把 localStorage['dsh-workbench:diag'] 发过来就能定位。
       try {
