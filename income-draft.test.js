@@ -163,6 +163,20 @@ test('writePeriodValues：预测期 label 1..5 写手动输入字符串', () => 
   assert.equal(tree.children[1].periodDataList[3].configVal, null);
 });
 
+test('GROUPS：全部 26 组 id 带 191698 前缀（type-2/3 回归，线上 group/list 实测）', () => {
+  const keys = Object.keys(GROUPS);
+  assert.equal(keys.length, 26);
+  for (const k of keys) {
+    const id = String(GROUPS[k]);
+    assert.ok(id.startsWith('191698'), k + ' 的 id 缺少 191698 前缀：' + id);
+    assert.equal(id.length, 15, k + ' 的 id 长度异常：' + id);
+  }
+  // 关键锚点：type-1 起点、type-2 起点、type-3 末点
+  assert.equal(GROUPS.equity, 191698210652160);
+  assert.equal(GROUPS.adjBalanceSheet, 191698232016896);
+  assert.equal(GROUPS.perpetuityEdit, 191698232016903);
+});
+
 test('newUuid / newNodeDefaults：默认字段与 UUID', () => {
   assert.equal(typeof newUuid(), 'string');
   assert.ok(newUuid().length >= 32);

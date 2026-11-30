@@ -60,6 +60,8 @@
     "finance_scan.py",
     "finance-allocation.js",
     "income-draft.js",
+    "income-browser.js",
+    "income-browser.test.js",
     "company-folder-ownership.js",
     "finance_multi_scan.py",
     "finance_statement.py",

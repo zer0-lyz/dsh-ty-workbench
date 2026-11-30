@@ -37,6 +37,9 @@ import { collectContentItemIds, FULL_CONTENT_CHUNK, MAX_FULL_ITEMS } from './rep
 import { buildOnlineSnapshot } from './report-online-snapshot.js';
 import { buildData as tySyncData, runSync as tySyncRun, resolveOpencliRoot, openSyncSpace } from './tysync.js';
 import { scanFinanceAllocation, resolveFinanceAllocation, copyFinanceAllocation, FINANCE_CATEGORIES } from './finance-allocation.js';
+// 收益法底稿写入引擎：复用 opencli Browser Bridge，在用户已登录的天源页面里同源 fetch。
+// 纯协议逻辑（income-draft.js）已单测，本模块只负责「把命令送进页面并取回结果」。
+import { runIncomeCommand, INCOME_REV } from './income-browser.js';
 import { inspectCompanyFolders, bindCompanyFolder, reconfirmCompanyFolderName, rebindMissingCompanyFolder, confirmCompanyFolderIdentity } from './company-folder-ownership.js';
 
 const name = 'workbench';
@@ -2321,7 +2324,7 @@ export function apply(ctx) {
   const G = globalThis;
   // 版本号写进 ~/.dsh/workbench-host-applied.json 的 rev 字段，排障时用来确认
   // 运行中的进程到底加载了哪一版宿主代码。改了宿主逻辑就往上加一。
-  const REV = 'rev73-income-draft'; // rev73：+ 吸收同事收益法底稿录入协议（income-draft.js / scripts/income-draft.mjs / 对话技能 income-draft-entry）。rev72：+ 客户端把 sidebarRight / betterSidebar 从硬 inject 改为可选 ctx.inject 作用域（缺服务不再让整个 apply 挂起、主面板与侧栏入口照常注册，服务迟到时再激活、卸载时回滚）+ 别名自检只做提示不再断言侧栏必消失（修复 link: 相对路径解析）；+ 发布包补齐运行时文件（vehicle-upload.js / folder-template.js / UNO 桥 / 页脚与打印脚本）。rev71：+ 未分配财务资料一键分配到公司夹（finance-allocation.js：持久数据校验绑定、逐级 mkdir 防符号链接、finance_multi_scan.py 多公司批量扫描）+ 公司夹归属校验（company-folder-ownership.js）+ 对话直连天源财报/底稿导入。rev70：+ 界面状态持久化（记住上次所在页签/子页/打开的项目/导出工作区参数：模式、打印格式、输出目录），存 settings.ui 与 settings.exportPrefs，localStorage+磁盘双写。rev69：+ 真实报表解析（无「行次」列、Excel 序列号日期、科目编码列、左右并排）+ python 按能力挑解释器（.xls 要 xlrd）+ AI 兜底解析（/project/finance/ai-parse，规则认不出的页交给模型读）。rev68：+ 财务报表文件夹批量导入（/project/finance/scan + finance_scan.py）。上一轮：+ 修复增删行规划阶段平方级退化：_print_bounds 把 range_boundaries 的第4个返回值(max_row)当成了 max_col，导致 _block_ok 对 3716 列调用 ws.cell 凭空造格、occupied 每行扫全部单元格；某项目明细表规划 620 秒→0.02 秒，整条链路 10分47秒→9.9秒，19 处变更与修复前一致；+ 加包名漂移自检：Loading 名与 package.json name 不一致会让宿主 nearestPackage 跳过 client bundle（侧栏消失但路由正常），apply 启动时扫各 profile 依赖并告警
+  const REV = 'rev74-income-ui'; // rev74：+ 收益法底稿面板 UI：/api/workbench/income/run 路由（读分组/读树/写入/回查全走用户已登录页面，写操作显式 confirm）+ income-browser.js 引擎 + 修复技能注册（skills/ 全部注册，自检 1→2）+ 修正 type-2/3 分组 ID（加 191698 前缀，线上实测）。rev73：+ 吸收同事收益法底稿录入协议（income-draft.js / scripts/income-draft.mjs / 对话技能 income-draft-entry）。rev72：+ 客户端把 sidebarRight / betterSidebar 从硬 inject 改为可选 ctx.inject 作用域（缺服务不再让整个 apply 挂起、主面板与侧栏入口照常注册，服务迟到时再激活、卸载时回滚）+ 别名自检只做提示不再断言侧栏必消失（修复 link: 相对路径解析）；+ 发布包补齐运行时文件（vehicle-upload.js / folder-template.js / UNO 桥 / 页脚与打印脚本）。rev71：+ 未分配财务资料一键分配到公司夹（finance-allocation.js：持久数据校验绑定、逐级 mkdir 防符号链接、finance_multi_scan.py 多公司批量扫描）+ 公司夹归属校验（company-folder-ownership.js）+ 对话直连天源财报/底稿导入。rev70：+ 界面状态持久化（记住上次所在页签/子页/打开的项目/导出工作区参数：模式、打印格式、输出目录），存 settings.ui 与 settings.exportPrefs，localStorage+磁盘双写。rev69：+ 真实报表解析（无「行次」列、Excel 序列号日期、科目编码列、左右并排）+ python 按能力挑解释器（.xls 要 xlrd）+ AI 兜底解析（/project/finance/ai-parse，规则认不出的页交给模型读）。rev68：+ 财务报表文件夹批量导入（/project/finance/scan + finance_scan.py）。上一轮：+ 修复增删行规划阶段平方级退化：_print_bounds 把 range_boundaries 的第4个返回值(max_row)当成了 max_col，导致 _block_ok 对 3716 列调用 ws.cell 凭空造格、occupied 每行扫全部单元格；某项目明细表规划 620 秒→0.02 秒，整条链路 10分47秒→9.9秒，19 处变更与修复前一致；+ 加包名漂移自检：Loading 名与 package.json name 不一致会让宿主 nearestPackage 跳过 client bundle（侧栏消失但路由正常），apply 启动时扫各 profile 依赖并告警
   // 仅提示其他 profile 的 link: 别名；不能据此断定当前客户端加载失败。
   // 加载是否成功取决于当前生效条目、解析分支及客户端模块图；请结合实际日志验证。
   try {
@@ -2922,6 +2925,39 @@ export function apply(ctx) {
     },
     {
       path: PREFIX + '/ping', methods: ['GET', 'HEAD'], fetch: () => json({ ok: true, name: 'dsh-workbench', at: new Date().toISOString() }),
+    },
+
+    // ───────────── 收益法底稿写入（面板 UI 后端） ─────────────
+    // 所有命令都转发到 income-browser.js：在用户已登录的天源收益法页面里同源 fetch。
+    // 读命令（groups/config/predict/verify）无副作用；写命令（seed/history/fix-root）
+    // 必须在 body 里显式 confirm===true，否则 400。
+    {
+      path: PREFIX + '/income/run', methods: ['POST'], fetch: async (req) => {
+        try {
+          const raw = await req.text();
+          if (Buffer.byteLength(raw, 'utf8') > 2 * 1024 * 1024) return json({ ok: false, error: '请求过大' }, 413);
+          const body = JSON.parse(raw);
+          const command = String(body.command || '');
+          // 两层校验：income-browser 内部还会再校验一次（纵深防御）
+          const readOnly = ['groups', 'config', 'predict', 'verify'].includes(command);
+          const write = ['seed', 'history', 'fix-root'].includes(command);
+          if (!readOnly && !write) return json({ ok: false, error: '不支持的命令：' + command }, 400);
+          if (write && body.confirm !== true) return json({ ok: false, error: '写操作需要显式确认（confirm=true）', code: 'CONFIRM_REQUIRED' }, 400);
+          const result = await runIncomeCommand({
+            command,
+            projectId: body.projectId,
+            companyId: body.companyId,
+            groupId: body.groupId,
+            names: body.names,
+            rows: body.rows,
+            fixRoot: body.fixRoot,
+            confirm: body.confirm,
+          });
+          return json({ ok: true, result });
+        } catch (e) {
+          return json({ ok: false, error: String(e.message || e), code: e && e.code }, 400);
+        }
+      },
     },
     {
       path: PREFIX + '/ty/status', methods: ['GET', 'HEAD'], fetch: async () => { try { return json(await ty.status()); } catch (e) { return json({ error: e.message }, 500); } },
@@ -5548,40 +5584,48 @@ export function apply(ctx) {
     try { skills = typeof ctx.get === 'function' ? ctx.get('skills') : null; } catch (_) { skills = null; }
     if (!skills || typeof skills.register !== 'function') return () => {};
     // 整段兜底：技能注册是附加能力，任何异常只降级为日志。
-    // 绝不能让它把 apply() 抛穿——那会把本 entry 之前注册的 82 条路由一并回滚，
+    // 绝不能让它把 apply() 抛穿——那会把本 entry 之前注册的路由一并回滚，
     // 前端只会看到宿主兜底的 404 "not found"（曾因 path 未导入踩过一次）。
     try {
-      const skillDir = join(dirname(fileURLToPath(import.meta.url)), 'skills', 'tianyuan-query');
-      const skillFile = join(skillDir, 'SKILL.md');
-      let raw;
-      try { raw = readFileSync(skillFile, 'utf8'); } catch (e) {
-        ctx.logger && ctx.logger.warn && ctx.logger.warn('[workbench] 内置技能不可读: ' + e.message);
+      // 遍历 skills/ 下所有含合法 SKILL.md 的子目录，逐个注册。
+      // 原来硬编码成单个 tianyuan-query，导致后来加的 income-draft-entry 永远不注册。
+      const skillsRoot = join(dirname(fileURLToPath(import.meta.url)), 'skills');
+      let entries = [];
+      try { entries = readdirSync(skillsRoot, { withFileTypes: true }); } catch (e) {
+        ctx.logger && ctx.logger.warn && ctx.logger.warn('[workbench] 技能目录不可读: ' + e.message);
         return () => {};
       }
-      // 读 frontmatter 的 name/description；缺任何一个都不注册（和宿主校验口径一致）。
-      let name = '', desc = '';
-      const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
-      if (fm) {
-        for (const line of fm[1].split(/\r?\n/)) {
-          const m = /^(name|description):\s*(.*)$/.exec(line);
-          if (m) { if (m[1] === 'name') name = m[2].trim(); else desc = m[2].trim(); }
+      for (const ent of entries) {
+        if (!ent.isDirectory()) continue;
+        const skillDir = join(skillsRoot, ent.name);
+        const skillFile = join(skillDir, 'SKILL.md');
+        let raw;
+        try { raw = readFileSync(skillFile, 'utf8'); } catch (_) { continue; }
+        // 读 frontmatter 的 name/description；缺任何一个都不注册（和宿主校验口径一致）。
+        let name = '', desc = '';
+        const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
+        if (fm) {
+          for (const line of fm[1].split(/\r?\n/)) {
+            const m = /^(name|description):\s*(.*)$/.exec(line);
+            if (m) { if (m[1] === 'name') name = m[2].trim(); else desc = m[2].trim(); }
+          }
         }
-      }
-      if (!name || !desc) {
-        ctx.logger && ctx.logger.warn && ctx.logger.warn('[workbench] 内置技能缺 name/description frontmatter，未注册');
-        return () => {};
-      }
-      try {
-        skills.register({
-          name,
-          description: desc,
-          source: 'bundled',
-          content: raw.slice(fm ? fm[0].length : 0),
-          resourceBase: { kind: 'directory', path: skillDir },
-        });
-        ctx.logger && ctx.logger.info && ctx.logger.info('[workbench] 已注册内置技能 ' + name);
-      } catch (e) {
-        ctx.logger && ctx.logger.warn && ctx.logger.warn('[workbench] 内置技能注册被拒 (' + name + '): ' + e.message);
+        if (!name || !desc) {
+          ctx.logger && ctx.logger.warn && ctx.logger.warn('[workbench] 内置技能 ' + ent.name + ' 缺 name/description frontmatter，未注册');
+          continue;
+        }
+        try {
+          skills.register({
+            name,
+            description: desc,
+            source: 'bundled',
+            content: raw.slice(fm ? fm[0].length : 0),
+            resourceBase: { kind: 'directory', path: skillDir },
+          });
+          ctx.logger && ctx.logger.info && ctx.logger.info('[workbench] 已注册内置技能 ' + name);
+        } catch (e) {
+          ctx.logger && ctx.logger.warn && ctx.logger.warn('[workbench] 内置技能注册被拒 (' + name + '): ' + e.message);
+        }
       }
     } catch (e) {
       ctx.logger && ctx.logger.warn && ctx.logger.warn('[workbench] 内置技能注册异常，已跳过: ' + (e && e.message || e));

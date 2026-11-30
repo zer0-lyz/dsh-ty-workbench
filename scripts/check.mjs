@@ -21,7 +21,7 @@
  */
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = dirname(HERE);
@@ -138,22 +138,49 @@ else fail('缺少关键路由：\n      ' + missing.join('\n      '));
 
 // ───────────────────────── 6. 内置技能 ─────────────────────────
 console.log('[5/6] 内置技能');
+// 磁盘上 skills/ 下每个含合法 SKILL.md 的目录都应被注册。
+// 原来只硬校验 tianyuan-query，导致 income-draft-entry 漏注册也没被发现。
+let skillDirs = [];
+try {
+  skillDirs = readdirSync(join(ROOT, 'skills'), { withFileTypes: true })
+    .filter(e => e.isDirectory()).map(e => e.name);
+} catch (e) {
+  fail('skills/ 目录读取失败：' + e.message);
+}
+const expectedSkills = [];
+for (const dir of skillDirs) {
+  const file = join(ROOT, 'skills', dir, 'SKILL.md');
+  let raw;
+  try { raw = readFileSync(file, 'utf8'); } catch (e) {
+    fail('skills/' + dir + '/SKILL.md 读取失败：' + e.message);
+    continue;
+  }
+  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
+  if (!fm) { fail('skills/' + dir + '/SKILL.md 缺 frontmatter'); continue; }
+  const nameM = /^name:\s*(.*)$/m.exec(fm[1]);
+  const descM = /^description:\s*(.*)$/m.exec(fm[1]);
+  const name = nameM && nameM[1].trim();
+  // description 可能是 `|` 多行块，只要非空即可
+  const desc = descM && descM[1].trim();
+  if (!name || (!desc && !/^description:\s*\|/m.test(fm[1]))) {
+    fail('skills/' + dir + '/SKILL.md frontmatter 缺 name 或 description');
+    continue;
+  }
+  expectedSkills.push(name);
+  ok('skills/' + dir + '/SKILL.md frontmatter 完整（name=' + name + '）');
+}
 if (skillRegs.length === 0) {
   fail('内置技能未注册（skills 服务缺失或 SKILL.md 读不到）');
 } else {
-  const s = skillRegs[0];
-  if (s.name && s.description) ok('已注册内置技能 ' + s.name);
-  else fail('内置技能缺 name/description');
-}
-// 直接校验磁盘上的 SKILL.md，避免「注册了但 frontmatter 其实残缺」
-try {
-  const raw = readFileSync(join(ROOT, 'skills', 'tianyuan-query', 'SKILL.md'), 'utf8');
-  const fm = /^---\r?\n([\s\S]*?)\r?\n---/.exec(raw);
-  if (!fm) fail('skills/tianyuan-query/SKILL.md 缺 frontmatter');
-  else if (!/^name:\s*\S/m.test(fm[1]) || !/^description:\s*\S/m.test(fm[1])) fail('SKILL.md frontmatter 缺 name 或 description');
-  else ok('SKILL.md frontmatter 完整');
-} catch (e) {
-  fail('skills/tianyuan-query/SKILL.md 读取失败：' + e.message);
+  const registeredNames = new Set(skillRegs.map(s => s.name));
+  for (const n of expectedSkills) {
+    if (registeredNames.has(n)) ok('已注册内置技能 ' + n);
+    else fail('内置技能未注册：' + n);
+  }
+  // 额外注册的不算错，只提示
+  for (const s of skillRegs) {
+    if (!s.name || !s.description) fail('注册的技能缺 name/description');
+  }
 }
 
 // ───────────── 包名与 client factory id 一致性 ─────────────

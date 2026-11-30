@@ -8209,6 +8209,131 @@ window.__ModuleLoader__.load({
               })) : null)));
     }
 
+    // ───────────────── 收益法底稿面板 ─────────────────
+    // 协议层固化在income-draft.js（纯函数、已单测），页面上下文执行在income-browser.js。
+    // 这里只做「填项目/公司 → 选分组 → 读树 → 写入 → 回查」的界面，写操作一律二次确认。
+    function IncomeDraft({ s, toast }) {
+      const [projectId, setProjectId] = useState((s.settings && s.settings.ui && s.settings.ui.incomeProjectId) || '');
+      const [companyId, setCompanyId] = useState((s.settings && s.settings.ui && s.settings.ui.incomeCompanyId) || '');
+      const [groups, setGroups] = useState(null);
+      const [groupId, setGroupId] = useState('');
+      const [config, setConfig] = useState(null);
+      const [predict, setPredict] = useState(null);
+      const [verify, setVerify] = useState(null);
+      const [busy, setBusy] = useState('');
+      const [log, setLog] = useState('');
+      const [names, setNames] = useState('');
+      const [historyJson, setHistoryJson] = useState('{\n  "rows": [\n    { "name": "员工费用", "values": ["", "", ""] }\n  ]\n}');
+      const [fixRoot, setFixRoot] = useState(true);
+      const [pending, setPending] = useState(null); // { command, label, payload }
+      const api = async (path, opts) => { const r = await fetch(PREFIX + path, opts); const d = await r.json().catch(() => ({})); if (!r.ok || d.error) { const e = new Error(d.error || ('HTTP ' + r.status)); e.code = d.code; throw e; } return d; };
+      const persistIds = (p, c) => patch('settings', x => ({ ...x, ui: { ...(x.ui || {}), incomeProjectId: p, incomeCompanyId: c } }));
+      const setProj = v => { setProjectId(v); persistIds(v, companyId); };
+      const setComp = v => { setCompanyId(v); persistIds(projectId, v); };
+      const idsOk = () => {
+        if (!/^\d+$/.test(String(projectId || '').trim()) || !/^\d+$/.test(String(companyId || '').trim())) {
+          toast('请先填写纯数字的项目 ID 与公司 ID', 'warn'); return false;
+        }
+        return true;
+      };
+      const call = async (command, payload, { quiet } = {}) => {
+        setBusy(command);
+        try {
+          const d = await api('/income/run', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(Object.assign({ command, projectId: String(projectId).trim(), companyId: String(companyId).trim() }, payload || {})),
+          });
+          const t = new Date().toLocaleTimeString('zh-CN');
+          setLog(prev => '[' + t + '] ' + command + ' ✓ ' + JSON.stringify(d.result || {}).slice(0, 600) + '\n' + prev);
+          if (!quiet) toast(command + ' 完成', 'ok');
+          return d.result;
+        } catch (e) {
+          const t = new Date().toLocaleTimeString('zh-CN');
+          setLog(prev => '[' + t + '] ' + command + ' ✗ ' + (e.message || e) + '\n' + prev);
+          toast(command + ' 失败：' + (e.message || e), 'danger');
+          return null;
+        } finally { setBusy(''); }
+      };
+      const loadGroups = async () => {
+        if (!idsOk()) return;
+        const r = await call('groups', {}, { quiet: true });
+        if (r && r.data) setGroups(r.data);
+        else if (r && r.raw) { setGroups(null); toast('返回非 JSON，可能未登录天源', 'warn'); }
+      };
+      const pickGroup = g => { setGroupId(String(g.id)); setConfig(null); setPredict(null); setVerify(null); };
+      const needGroup = () => { if (!groupId) { toast('请先在分组表里选一个分组', 'warn'); return false; } return true; };
+      const readConfig = async () => { if (!needGroup()) return; const r = await call('config', { groupId: Number(groupId) }, { quiet: true }); if (r) setConfig(r); };
+      const readPredict = async () => { if (!needGroup()) return; const r = await call('predict', { groupId: Number(groupId) }, { quiet: true }); if (r) setPredict(r); };
+      const readVerify = async () => { if (!needGroup()) return; const r = await call('verify', { groupId: Number(groupId) }, { quiet: true }); if (r) setVerify(r); };
+      const parseHistory = () => {
+        try {
+          const spec = JSON.parse(historyJson);
+          const rows = spec.rows || [];
+          if (!Array.isArray(rows) || rows.length === 0) { toast('历史值 JSON 的 rows 不能为空', 'warn'); return null; }
+          return rows;
+        } catch (e) { toast('历史值 JSON 解析失败：' + e.message, 'warn'); return null; }
+      };
+      // 写操作：先弹确认，用户点确认后才带 confirm=true 真正执行
+      const askWrite = (command, label, payload) => setPending({ command, label, payload });
+      const doWrite = async () => {
+        if (!pending) return;
+        const p = pending; setPending(null);
+        await call(p.command, Object.assign({ groupId: Number(groupId) }, p.payload, { confirm: true }));
+      };
+      const groupName = groups ? (groups.find(g => String(g.id) === String(groupId)) || {}).name : '';
+      const cnfRoot = config && config.data && config.data[0];
+      const preRoot = predict && predict.data && predict.data[0];
+      return h('div', { className: 'wb-sec-wrap' },
+        h(Section, { title: '收益法底稿 · 项目与分组',
+          actions: h(Btn, { className: 'sm', disabled: !!busy, onClick: loadGroups }, busy === 'groups' ? '加载中…' : '加载分组') },
+          h('div', { className: 'wb-row', style: { gap: '10px', flexWrap: 'wrap' } },
+            h(Field, { label: '项目 ID（天源数字 ID）' }, h(Inp, { value: projectId, onChange: e => setProj(e.target.value), placeholder: '纯数字' })),
+            h(Field, { label: '公司 ID（被评估单位）' }, h(Inp, { value: companyId, onChange: e => setComp(e.target.value), placeholder: '纯数字' }))),
+          h('div', { style: { fontSize: '12px', color: '#888', margin: '6px 0' } }, '分组来自线上 group/list；所有读写都在你已登录的 Chrome · 天源页面里同源执行，不覆盖导入、不走整包导入。'),
+          groups && h(Table, {
+            cols: ['序号', '分组名', '类型', '分组 ID', ''],
+            rows: groups.map((g, i) => h('tr', { key: g.id, className: String(g.id) === String(groupId) ? 'wb-sel' : '', onClick: () => pickGroup(g), style: { cursor: 'pointer' } },
+              h('td', null, g.seq), h('td', null, g.name), h('td', null, 'type-' + g.type), h('td', null, String(g.id)),
+              h('td', null, String(g.id) === String(groupId) ? '已选' : ''))),
+          }),
+        groupId && h(Section, { title: '分组「' + (groupName || groupId) + '」· 读取',
+          actions: h('div', { className: 'wb-row', style: { gap: '6px' } },
+            h(Btn, { className: 'sm', disabled: !!busy, onClick: readConfig }, '读模型设定'),
+            h(Btn, { className: 'sm', disabled: !!busy, onClick: readPredict }, '读信息录入'),
+            h(Btn, { className: 'sm', disabled: !!busy, onClick: readVerify }, '回查核对')) },
+          cnfRoot && h('div', { style: { marginBottom: '8px' } },
+            h('div', { className: 'wb-label' }, '模型设定：' + (cnfRoot.nodeName || '') + ' · 子节点 ' + ((cnfRoot.childList || []).length) + ' 个'),
+            h('div', { style: { fontSize: '12px', color: '#666' } }, (cnfRoot.childList || []).map(c => c.nodeName).join('、') || '—')),
+          preRoot && h('div', null,
+            h('div', { className: 'wb-label' }, '信息录入：' + (preRoot.nodeName || '') + ' · 子节点 ' + ((preRoot.children || []).length) + ' 个 · 根 dataSource=' + preRoot.dataSource),
+            h(Table, { cols: ['子节点', '历史期值（nodeVal）'], rows: (preRoot.children || []).map((c, i) => h('tr', { key: i },
+              h('td', null, c.nodeName || (c.modelConfig && c.modelConfig.nodeName) || ''),
+              h('td', null, (c.periodDataList || []).map(p => (p.nodeVal == null ? '—' : p.nodeVal)).join(' / ') || '—'))) }))),
+          verify && h('div', { style: { marginTop: '8px', fontSize: '12px' } }, '回查：子节点 ' + verify.childCount + ' 个 · 根历史期值 ' + JSON.stringify(verify.rootNodeVal || [])),
+        ),
+        groupId && h(Section, { title: '分组「' + (groupName || groupId) + '」· 写入（均需二次确认）' },
+          h('div', { className: 'wb-row', style: { gap: '10px', flexWrap: 'wrap', alignItems: 'flex-end' } },
+            h(Field, { label: '子节点名（逗号分隔，用于重建）' }, h(Inp, { value: names, onChange: e => setNames(e.target.value), placeholder: '例：员工费用,考核奖金' })),
+            h(Btn, { variant: 'danger', className: 'sm', disabled: !!busy || !names.trim(), onClick: () => askWrite('seed', '重建节点并写入历史值', { names: names.split(',').map(x => x.trim()).filter(Boolean), rows: (() => { try { return (JSON.parse(historyJson).rows || []); } catch (_) { return []; } })() }) }, '重建并写入历史 (seed)')),
+          h(Field, { label: '历史值 JSON（rows：name + 3 个历史期值，空串写 null）', full: true },
+            h('textarea', { className: 'wb-input', rows: 6, value: historyJson, onChange: e => setHistoryJson(e.target.value), style: { fontFamily: 'monospace', fontSize: '12px' } })),
+          h('div', { className: 'wb-row', style: { gap: '10px', alignItems: 'center', marginTop: '6px' } },
+            h(Btn, { variant: 'danger', className: 'sm', disabled: !!busy, onClick: () => { const rows = parseHistory(); if (rows) askWrite('history', '写入历史值', { rows, fixRoot: !!fixRoot }); } }, '写入历史值 (history)'),
+            h('label', { style: { fontSize: '12px' } }, h('input', { type: 'checkbox', checked: fixRoot, onChange: e => setFixRoot(e.target.checked) }), ' 同时修复根聚合 (dataSource=6)'),
+            h(Btn, { variant: 'danger', className: 'sm', disabled: !!busy, onClick: () => askWrite('fix-root', '修复根节点聚合', {}) }, '仅修复根聚合')),
+          h('div', { style: { fontSize: '12px', color: '#888', marginTop: '8px' } }, '写入后建议点「回查核对」确认落库；接口 200 不代表生效。seed 会先删旧节点再建新节点，请确认节点名无误。'),
+        ),
+        h(Section, { title: '操作日志',
+          actions: h(Btn, { className: 'sm', onClick: () => setLog('') }, '清空') },
+          h('pre', { style: { maxHeight: '220px', overflow: 'auto', whiteSpace: 'pre-wrap', fontSize: '12px', lineHeight: '1.6', background: '#f6f6f6', padding: '10px', borderRadius: '6px' } }, log || '暂无操作')),
+        pending && h(Modal, { title: '确认写入', onClose: () => setPending(null) },
+          h('div', null, '即将执行：', h('b', null, pending.label), '（分组 ', String(groupId), '）。该操作会修改线上底稿，且不可自动撤销。'),
+          h('div', { className: 'wb-row', style: { gap: '8px', marginTop: '14px', justifyContent: 'flex-end' } },
+            h(Btn, { className: 'sm', onClick: () => setPending(null) }, '取消'),
+            h(Btn, { variant: 'danger', className: 'sm', onClick: doWrite }, '确认写入'))),
+      );
+    }
+
     function Work({ s, sub, toast, go }) {
       // 「打开哪个项目」放在 Work 这一层：本地项目列表点名字进项目界面，天源项目页点名字
       // 也要能进同一个界面（而不是跳去天源网页）。两页共用同一个 openId，切页签不丢。
@@ -8222,8 +8347,9 @@ window.__ModuleLoader__.load({
       };
       return h('div', null,
         h('div', { className: 'wb-tabs' },
-          [['projects', '本地项目'], ['logs', '工时管理'], ['tylive', '天源项目'], ['vehicle', '车辆评估'], ['ty', '连接设置']].map(([k, t]) => h('button', { key: k, className: 'wb-tab ' + (sub === k || (!sub && k === 'projects') ? 'on' : ''), onClick: () => go('work', k) }, t))),
+          [['projects', '本地项目'], ['logs', '工时管理'], ['tylive', '天源项目'], ['income', '收益法底稿'], ['vehicle', '车辆评估'], ['ty', '连接设置']].map(([k, t]) => h('button', { key: k, className: 'wb-tab ' + (sub === k || (!sub && k === 'projects') ? 'on' : ''), onClick: () => go('work', k) }, t))),
         sub === 'logs' ? h(Timesheets, { s })
+          : sub === 'income' ? h(IncomeDraft, { s, toast })
           : sub === 'vehicle' ? h(VehicleEval, { s, toast })
           : sub === 'ty' ? h(Tianyuan, { s, toast })
             : sub === 'tylive' ? h(TyProjects, { s, toast, go, onOpenProject: openProject })

@@ -40,14 +40,17 @@ export const GROUPS = {
   auxStaff: 191698210652175,          // 辅助-职工薪酬
   commonNode: 191698210652176,        // 公共节点
   historyCheck: 191698210652177,      // 历史报表校验
-  adjBalanceSheet: 232016896,         // 调整后资产负债表
-  adjIncomeStatement: 232016897,      // 调整后利润表
-  surplusNonOp: 232016898,            // 溢余及非经数据
-  interestDebt: 232016899,            // 有息负债
-  daCapex2: 232016900,                // 折旧摊销及资本性支出
-  discountRate: 232016901,            // 折现率
-  outputVat: 232016902,               // 应交增值税
-  perpetuityEdit: 232016903,          // 永续期编辑
+  // ⚠️ type-2/3 分组 id 同样带 191698 前缀（2026-11-30 线上 group/list 实测）。
+  // 原来写成裸的 232016896..232016903，拿去 predict/config 查询会 500/空数据。
+  // 全部 26 组共享 191698 前缀，只是 type-1 base=210652160、type-2/3 base=232016896。
+  adjBalanceSheet: 191698232016896,   // 调整后资产负债表
+  adjIncomeStatement: 191698232016897,// 调整后利润表
+  surplusNonOp: 191698232016898,      // 溢余及非经数据
+  interestDebt: 191698232016899,      // 有息负债
+  daCapex2: 191698232016900,          // 折旧摊销及资本性支出
+  discountRate: 191698232016901,      // 折现率
+  outputVat: 191698232016902,         // 应交增值税
+  perpetuityEdit: 191698232016903,    // 永续期编辑（type=3）
 };
 
 // 录入方式 dataSource 取值（信息录入页「录入方式」下拉）
