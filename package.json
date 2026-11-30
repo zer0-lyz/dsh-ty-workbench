@@ -1,6 +1,6 @@
 {
   "name": "@zer0_y/dsh-ty-workbench",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "private": false,
   "type": "module",
   "description": "个人工作台：资产评估项目管理与工时、考证学习规划与考试提醒、自选股行情与买卖点提醒",
@@ -59,6 +59,7 @@
     "finance_import.py",
     "finance_scan.py",
     "finance-allocation.js",
+    "income-draft.js",
     "company-folder-ownership.js",
     "finance_multi_scan.py",
     "finance_statement.py",
@@ -85,6 +86,7 @@
     "tools/uno_bridge/row_bridge.py",
     "tools/uno_bridge/RowBridge.java",
     "scripts/check.mjs",
+    "scripts/income-draft.mjs",
     "skills/**"
   ],
   "dsh": {
