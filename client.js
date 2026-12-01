@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
     const PANEL_ID = 'workbench';
     let rightBar = null;   // ctx.sidebarRight, captured in apply()
     let workspacePicker = null; // optional DSH Host-native directory picker
+    let appCtx = null;          // plugin ctx, kept for late uiWorkspace lookup
     const STORE_KEY = 'dsh-workbench:v1';
     const PREFIX = '/api/workbench';   // same-origin host routes registered by index.js
     const TY_BASE = 'https://ty.zhrdc.net/project/my';
@@ -924,10 +925,30 @@ window.__ModuleLoader__.load({
       const p2 = v.path || v.dir || v.directory || v.absolutePath || '';
       return String(p2 || '').trim();
     }
+    // 目录选择器：优先 uiWorkspace 服务，其次 DSH 桌面壳原生 preload（__DSH_DIRECTORY_PICKER__）。
+    // 只认一种来源的话，uiWorkspace 晚到/未注入时「选择目录」按钮会整个消失。
+    function liveWorkspacePicker() {
+      if (workspacePicker) return workspacePicker;
+      // ctx.get 是同步的，服务晚到也能在这里补上，避免 apply() 时的一次性快照永久为 null。
+      if (appCtx && typeof appCtx.get === 'function') {
+        try {
+          const s = appCtx.get('uiWorkspace');
+          if (s && typeof s.pickDirectory === 'function') { workspacePicker = s; return s; }
+        } catch (_) { /* 服务尚未就绪 */ }
+      }
+      return null;
+    }
+    function directoryPickerAvailable() {
+      if (liveWorkspacePicker()) return true;
+      try { return !!(window.__DSH_DIRECTORY_PICKER__ && typeof window.__DSH_DIRECTORY_PICKER__.pick === 'function'); } catch (_) { return false; }
+    }
     async function pickDirectoryPath() {
-      if (!workspacePicker) throw new Error('这个环境没有目录选择器，请手动粘贴绝对路径');
-      const picked = await workspacePicker.pickDirectory();
-      return dirOfPicked(picked);
+      const svc = liveWorkspacePicker();
+      if (svc) { const picked = await svc.pickDirectory(); return dirOfPicked(picked); }
+      let native = null;
+      try { native = window.__DSH_DIRECTORY_PICKER__; } catch (_) { native = null; }
+      if (native && typeof native.pick === 'function') return dirOfPicked(await native.pick());
+      throw new Error('这个环境没有目录选择器，请手动粘贴绝对路径');
     }
 
     // 选一个已存在的本地文件夹并绑定：先弹系统选目录，再探测一下里面有什么（避免绑错）。
@@ -6355,10 +6376,10 @@ window.__ModuleLoader__.load({
         setReportDialog({
           token, project: p, status: 'confirm',
           method: 'web',              // web=网页端原生（默认，内容最全）| json=本地重建
-          engine: 'browser',          // 只走你的真实浏览器（共享登录态）
+          engine: 'browser',          // browser=真实浏览器（默认）| mcp=天源 MCP 直连（不依赖 Chrome）
           companies: [], selected: [], loadingCompanies: true,
           types: [1, 2], mode: 'current',   // current=导出当前版本 | refresh=生成新版本
-          webProbe: null, webReports: null,
+          webProbe: null, webReports: null, mcpProbe: null, mcpReports: null,
           applyFormat: true,          // 原生导出时按报告格式页处理表格
           outputDir: '', jobId: null, message: '',
         });
@@ -6374,26 +6395,35 @@ window.__ModuleLoader__.load({
               await fetch(PREFIX + '/ty/browser/bridge', { method: 'POST' }).then(r => r.json()).catch(() => null);
             }
           } catch (_) { /* 自检失败不阻断主流程，后面读取会给出真实原因 */ }
-          const [co, web] = await Promise.all([
+          const [co, web, mco, mweb] = await Promise.all([
             fetch(PREFIX + '/ty/browser/companies?projectId=' + encodeURIComponent(projectId), { cache: 'no-store' }).then(r => r.json()).catch(e => ({ ok: false, error: String(e.message || e) })),
             fetch(PREFIX + '/ty/browser/probe?projectId=' + encodeURIComponent(projectId), { cache: 'no-store' }).then(r => r.json()).catch(e => ({ ok: false, error: String(e.message || e) })),
+            fetch(PREFIX + '/ty/mcp/companies?projectId=' + encodeURIComponent(projectId), { cache: 'no-store' }).then(r => r.json()).catch(e => ({ ok: false, error: String(e.message || e) })),
+            fetch(PREFIX + '/ty/mcp/probe?projectId=' + encodeURIComponent(projectId), { cache: 'no-store' }).then(r => r.json()).catch(e => ({ ok: false, error: String(e.message || e) })),
           ]);
           const list = (co && co.ok && Array.isArray(co.companies)) ? co.companies : [];
+          const mcpList = (mco && mco.ok && Array.isArray(mco.companies)) ? mco.companies : [];
+          // 公司矩阵优先用浏览器通道（类型信息最全）；浏览器不通但 MCP 通时回退 MCP
+          const useList = list.length ? list : mcpList;
           const selTypes = {};
-          for (const c of list) selTypes[String(c.id)] = (c.types || []).slice().sort();
+          for (const c of useList) selTypes[String(c.id)] = (c.types || []).slice().sort();
           setReportDialog(d => d && d.token === token ? {
             ...d,
-            companies: list,
-            selected: list.filter(c => (c.types || []).length).map(c => c.id),
+            companies: useList,
+            selected: useList.filter(c => (c.types || []).length).map(c => c.id),
             selTypes,
             loadingCompanies: false,
-            companyError: (co && !co.ok) ? (co.error || '读取公司列表失败') : '',
-            companyExpired: !!(co && !co.ok && co.code === 'NOT_LOGGED_IN'),
+            companyError: (co && !co.ok && !mco.ok) ? ((co.error || mco.error) || '读取公司列表失败') : '',
+            companyExpired: !!(co && !co.ok && co.code === 'NOT_LOGGED_IN' && (!mco || !mco.ok)),
             companyBridgeDown: !!(co && !co.ok && co.code === 'BRIDGE_DISCONNECTED'),
             webProbe: web,
+            mcpProbe: mweb,
           } : d);
           if (web && web.ok && web.logged && Array.isArray(web.reports)) {
             setReportDialog(d => d && d.token === token ? { ...d, webReports: web.reports } : d);
+          }
+          if (mweb && mweb.ok && mweb.logged && Array.isArray(mweb.reports)) {
+            setReportDialog(d => d && d.token === token ? { ...d, mcpReports: mweb.reports } : d);
           }
         })();
       };
@@ -6420,10 +6450,11 @@ window.__ModuleLoader__.load({
         const items = buildReportItems(d0);
         // 二次确认：网页端 refresh 模式会写入天源系统
         if (d0.method === 'web' && d0.mode === 'refresh') {
+          if (d0.engine === 'mcp') { setReportDialog(d => d && ({ ...d, message: 'MCP 直连通道只支持「导出当前版本」；生成新版本请切回浏览器通道' })); return; }
           if (!confirm(`即将为 ${d0.selected.length} 家公司生成【新版本】${d0.types.map(t => ({1:'报告',2:'说明',3:'长投说明'}[t])).join('+')}。\n\n这会调用天源系统「生成报告」，每次生成会使版本号 +1 并写入系统（旧版保留可回溯）。\n\n共 ${items.length} 项作业。确认执行？`)) return;
         } else {
           const tip = d0.method === 'web'
-            ? `将从天源网页端下载 ${items.length} 份【当前已生成版本】的原生 Word。`
+            ? (d0.engine === 'mcp' ? `将通过天源 MCP 直连下载 ${items.length} 份【当前已生成版本】的原生 Word（不依赖浏览器）。` : `将从天源网页端下载 ${items.length} 份【当前已生成版本】的原生 Word。`)
             : `将用本地 JSON 通道重建 ${items.length} 份 Word（明细附表与表格内图片会缺失）。`;
           if (!confirm(tip + '\n\n确认执行？')) return;
         }
@@ -6433,7 +6464,8 @@ window.__ModuleLoader__.load({
 
         if (d0.method === 'web') {
           try {
-            const r = await fetch(PREFIX + '/ty/browser/export', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+            const endpoint = d0.engine === 'mcp' ? '/ty/mcp/export' : '/ty/browser/export';
+            const r = await fetch(PREFIX + endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json' },
               body: JSON.stringify({ jobId, projectId, applyFormat: d0.applyFormat !== false, items: items.map(i => ({ companyId: i.companyId, companyName: i.companyName, type: i.type, mode: i.mode })), outputDir: d0.outputDir || undefined, projectCode: d0.project.projectCode || '', projectName: d0.project.projectName || '' }) });
             const j = await r.json().catch(() => null);
             if (!r.ok || !j || j.ok === false) throw new Error((j && j.error) || ('HTTP ' + r.status));
@@ -6482,12 +6514,15 @@ window.__ModuleLoader__.load({
         const TYPE_LIST = [[1, '评估报告'], [2, '评估说明'], [3, '长投说明']];
         const update = patch => setReportDialog(prev => prev && ({ ...prev, ...patch }));
         const isWeb = d.method === 'web';
+        const isMcp = isWeb && d.engine === 'mcp';
         const webOk = d.webProbe && d.webProbe.ok && d.webProbe.logged;
+        const mcpOk = d.mcpProbe && d.mcpProbe.ok && d.mcpProbe.logged;
+        const engineOk = isMcp ? mcpOk : webOk;
         const total = isWeb
           ? buildReportItems(d).length
           : (d.selected || []).length * (d.types || []).length;
         const canRun = d.status === 'confirm' && total > 0 && !!numericId(d.project.id)
-          && (!d.outputDir || absolutePath(d.outputDir)) && (!isWeb || webOk);
+          && (!d.outputDir || absolutePath(d.outputDir)) && (!isWeb || engineOk);
         const pct = d.total ? Math.min(100, Math.round((d.done || 0) * 100 / d.total)) : 0;
         return h(Modal, { title: '报告/说明 · 导出工作区', onClose: () => (d.status === 'running' ? null : setReportDialog(null)), style: { width: 'min(900px, 100%)', maxHeight: '92vh' } },
           h('div', { className: 'wb-hint', style: { marginBottom: 14 } }, esc(d.project.projectName || '未命名项目'), ' · ', esc(d.project.projectCode || '无编号'), ' · ID ', esc(d.project.id)),
@@ -6504,7 +6539,20 @@ window.__ModuleLoader__.load({
                 h('div', { className: 'wb-hint', style: { marginLeft: 22 } }, desc)))) ,
 
 
-          isWeb && webOk ? h('div', { className: 'wb-hint', style: { marginTop: 6 } },
+          // 引擎选择（仅原生导出模式）：浏览器 vs MCP 直连
+          isWeb ? h('div', { className: 'wb-sec', style: { margin: '10px 0 0' } },
+            h('div', { className: 'wb-sec-h' }, h('h2', null, '取数通道')),
+            [['browser', '真实浏览器（默认）', '通过 opencli 驱动你正在用的 Chrome 下载；支持「导出当前版本」与「生成新版本」。'],
+             ['mcp', '天源 MCP 直连', '直接调天源 MCP 接口下载，不依赖 Chrome/opencli；只支持「导出当前版本」。']].map(([k, t, desc]) =>
+              h('label', { key: k, style: { display: 'block', padding: '7px 0', cursor: d.status === 'confirm' ? 'pointer' : 'default', opacity: d.status === 'confirm' ? 1 : .6 } },
+                h('input', { type: 'radio', name: 'rd-engine', checked: d.engine === k, disabled: d.status !== 'confirm', onChange: () => update({ engine: k }) }),
+                h('b', null, ' ' + t),
+                k === 'mcp' && d.mcpProbe && !mcpOk ? h('span', { className: 'wb-hint', style: { color: 'var(--dsw-alias-state-error-primary,#c0392b)' } }, '　不可用：' + (d.mcpProbe.error || (d.mcpProbe.logged === false ? '天源 MCP 未连接' : '未知'))) : null,
+                k === 'browser' && d.webProbe && !webOk ? h('span', { className: 'wb-hint', style: { color: 'var(--dsw-alias-state-error-primary,#c0392b)' } }, '　不可用：' + (d.webProbe.error || (d.webProbe.logged === false ? '天源未登录' : '未知'))) : null,
+                h('div', { className: 'wb-hint', style: { marginLeft: 22 } }, desc)))) : null,
+
+
+          isWeb && !isMcp && webOk ? h('div', { className: 'wb-hint', style: { marginTop: 6 } },
             '已连接你的浏览器，登录态正常',
             ' · 系统现有 ' + ((d.webReports || []).length) + ' 份文档',
             h(Btn, { className: 'sm', style: { marginLeft: 8 }, disabled: d.status !== 'confirm', onClick: async () => {
@@ -6513,7 +6561,16 @@ window.__ModuleLoader__.load({
                 if (rr && rr.ok && rr.logged) update({ webProbe: rr, webReports: rr.reports || [], tyLoginError: '' });
                 else update({ webProbe: rr || { ok: false, logged: false }, tyLoginError: (rr && (rr.error || rr.msg)) || '重新检测失败' });
               } }, '重新检测')) : null,
-          isWeb && d.webProbe && !webOk && d.status === 'confirm' ? h('div', { className: 'wb-sec', style: { marginTop: 8, padding: 10 } },
+          isWeb && isMcp && mcpOk ? h('div', { className: 'wb-hint', style: { marginTop: 6 } },
+            '已连接天源 MCP，登录态正常',
+            ' · 系统现有 ' + ((d.mcpReports || []).length) + ' 份文档',
+            h(Btn, { className: 'sm', style: { marginLeft: 8 }, disabled: d.status !== 'confirm', onClick: async () => {
+                const projectId = numericId(d.project.id);
+                const rr = await fetch(PREFIX + '/ty/mcp/probe?projectId=' + encodeURIComponent(projectId), { cache: 'no-store' }).then(x => x.json()).catch(() => null);
+                if (rr && rr.ok && rr.logged) update({ mcpProbe: rr, mcpReports: rr.reports || [], tyLoginError: '' });
+                else update({ mcpProbe: rr || { ok: false, logged: false }, tyLoginError: (rr && (rr.error || rr.msg)) || '重新检测失败' });
+              } }, '重新检测')) : null,
+          isWeb && !isMcp && d.webProbe && !webOk && d.status === 'confirm' ? h('div', { className: 'wb-sec', style: { marginTop: 8, padding: 10 } },
             h('div', { className: 'wb-label' }, '需要用你已登录天源的浏览器'),
             h('div', { className: 'wb-hint', style: { marginBottom: 6 } },
               '这个功能通过 opencli 驱动你正在用的 Chrome（不读取、不导出 Cookie，也不改动天源接口）。请先在天源网页上完成登录，并保持 Chrome 开着，然后点「重新检测」。'),
@@ -6536,14 +6593,14 @@ window.__ModuleLoader__.load({
           isWeb ? h('div', { className: 'wb-sec', style: { marginTop: 14 } },
             h('div', { className: 'wb-sec-h' }, h('h2', null, '版本策略')),
             [['current', '导出当前版本', '直接下载系统中最新「已生成」的版本；若从未生成过则该类型会跳过并提示。'],
-             ['refresh', '生成新版本后导出', '先调用天源「生成报告」出新版（版本号 +1，写入系统），完成后再下载。']].map(([k, t, desc]) =>
-              h('label', { key: k, style: { display: 'block', padding: '7px 0', cursor: d.status === 'confirm' ? 'pointer' : 'default', opacity: d.status === 'confirm' ? 1 : .6 } },
-                h('input', { type: 'radio', name: 'rd-mode', checked: d.mode === k, disabled: d.status !== 'confirm', onChange: () => update({ mode: k }) }),
+             ['refresh', '生成新版本后导出', '先调用天源「生成报告」出新版（版本号 +1，写入系统），完成后再下载。' + (isMcp ? '（MCP 直连通道不支持）' : '')]].map(([k, t, desc]) =>
+              h('label', { key: k, style: { display: 'block', padding: '7px 0', cursor: (d.status === 'confirm' && !(isMcp && k === 'refresh')) ? 'pointer' : 'default', opacity: (isMcp && k === 'refresh') ? .45 : (d.status === 'confirm' ? 1 : .6) } },
+                h('input', { type: 'radio', name: 'rd-mode', checked: d.mode === k, disabled: d.status !== 'confirm' || (isMcp && k === 'refresh'), onChange: () => update({ mode: k }) }),
                 h('b', null, ' ' + t),
                 h('div', { className: 'wb-hint', style: { marginLeft: 22 } }, desc))),
-            d.webReports && d.webReports.length ? h('div', { style: { marginTop: 8, maxHeight: 120, overflow: 'auto', border: '1px solid var(--dsw-alias-border-l1,#ddd)', borderRadius: 8, padding: 8 } },
+            (isMcp ? (d.mcpReports || []) : (d.webReports || [])).length ? h('div', { style: { marginTop: 8, maxHeight: 120, overflow: 'auto', border: '1px solid var(--dsw-alias-border-l1,#ddd)', borderRadius: 8, padding: 8 } },
               h('div', { className: 'wb-label' }, '系统现有文档'),
-              d.webReports.map((r, i) => h('div', { key: i, style: { fontSize: 11, padding: '2px 0' } },
+              (isMcp ? (d.mcpReports || []) : (d.webReports || [])).map((r, i) => h('div', { key: i, style: { fontSize: 11, padding: '2px 0' } },
                 (r.type ? ({ 1: '报告', 2: '说明', 3: '长投' }[r.type]) : '?'), ' · ', r.companyName || r.name || '?', ' · V', r.version, ' · ', Number(r.jobState) === 2 ? '已生成' : '状态' + (r.jobState ?? '?')))) : null
           ) : null,
 
@@ -6657,7 +6714,7 @@ window.__ModuleLoader__.load({
               h('div', { style: { flex: 1 } },
                 h('label', { className: 'wb-label', htmlFor: 'rd-out' }, '输出目录（留空使用工作台默认）'),
                 h(Inp, { id: 'rd-out', value: d.outputDir, disabled: d.status !== 'confirm', onChange: e => update({ outputDir: e.target.value }), placeholder: '留空 = 工作台数据目录/导出/项目/网页端', style: { width: '100%' } })),
-              workspacePicker && h(Btn, { className: 'sm', disabled: d.status !== 'confirm', onClick: () => pickExportDirectoryReport(update) }, '选择目录'))),
+              directoryPickerAvailable() && h(Btn, { className: 'sm', disabled: d.status !== 'confirm', onClick: () => pickExportDirectoryReport(update) }, '选择目录'))),
 
           // 动作 / 进度
           d.status === 'confirm' && h('div', { className: 'wb-row', style: { marginTop: 16, justifyContent: 'flex-end', alignItems: 'center' } },
@@ -6716,14 +6773,14 @@ window.__ModuleLoader__.load({
         }
       };
       const pickExportDirectory = async field => {
-        if (!workspacePicker) return;
+        if (!directoryPickerAvailable()) return;
         try {
           const path = await pickDirectoryPath();
           if (path) setExportDialog(prev => prev && prev.status === 'confirm' ? { ...prev, [field]: path, ...(field === 'sourcePath' ? { sourceFiles: null } : {}) } : prev);
         } catch (e) { toast('选择目录失败：' + String(e.message || e), 'danger'); }
       };
       const pickExportDirectoryReport = async update => {
-        if (!workspacePicker) return;
+        if (!directoryPickerAvailable()) return;
         try {
           const path = await pickDirectoryPath();
           if (path) update({ outputDir: path });
@@ -7032,10 +7089,10 @@ window.__ModuleLoader__.load({
                 [['auto', '自动导出整理'], ['manual', '选择已有工作簿手动整理']].map(([mode, label]) => h('label', { key: mode, style: { display: 'block', padding: '5px 0' } }, h('input', { type: 'radio', name: 'ty-export-mode', checked: d.mode === mode, disabled: d.status !== 'confirm', onChange: () => update({ mode }) }), ' ', label)),
                 d.mode === 'manual' && h('div', { style: { marginTop: 12 } }, h('label', { className: 'wb-label', htmlFor: 'ty-source-path' }, '源文件或文件夹绝对路径'), h(Inp, { id: 'ty-source-path', value: d.sourcePath, disabled: d.status !== 'confirm', onChange: e => update({ sourcePath: e.target.value, sourceFiles: null }), placeholder: '/绝对路径/工作簿.xlsx', style: { width: '100%' } })),
                 d.mode === 'manual' && h('div', { className: 'wb-row', style: { marginTop: 6 } },
-                  workspacePicker && h(Btn, { className: 'sm', disabled: d.status !== 'confirm', onClick: () => pickExportDirectory('sourcePath') }, '选择源文件夹'),
+                  directoryPickerAvailable() && h(Btn, { className: 'sm', disabled: d.status !== 'confirm', onClick: () => pickExportDirectory('sourcePath') }, '选择源文件夹'),
                   h(Btn, { className: 'sm', disabled: d.status !== 'confirm' || !absolutePath(d.sourcePath), onClick: () => listExportFiles(d.sourcePath) }, '列出文件夹中的工作簿')),
                 d.mode === 'manual' && Array.isArray(d.sourceFiles) && h('div', { style: { maxHeight: 150, overflow: 'auto' } }, d.sourceFiles.length ? d.sourceFiles.map(f => h(Btn, { key: f.path, className: 'sm', onClick: () => update({ sourcePath: f.path, sourceFiles: null }) }, f.name)) : h('span', { className: 'wb-hint' }, '该文件夹中没有工作簿'), d.filesTruncated && h('div', { className: 'wb-hint' }, '仅显示前 500 个文件')),
-                h('div', { style: { marginTop: 12 } }, h('label', { className: 'wb-label', htmlFor: 'ty-output-path' }, d.mode === 'manual' ? '现有输出目录绝对路径（必填）' : '输出根目录绝对路径（可选）'), h(Inp, { id: 'ty-output-path', value: d.outputDir, disabled: d.status !== 'confirm', onChange: e => update({ outputDir: e.target.value }), placeholder: d.mode === 'manual' ? '请输入现有目录的绝对路径' : '留空使用工作台默认输出目录', style: { width: '100%' } }), workspacePicker && h(Btn, { className: 'sm', disabled: d.status !== 'confirm', onClick: () => pickExportDirectory('outputDir') }, '选择输出目录')),
+                h('div', { style: { marginTop: 12 } }, h('label', { className: 'wb-label', htmlFor: 'ty-output-path' }, d.mode === 'manual' ? '现有输出目录绝对路径（必填）' : '输出根目录绝对路径（可选）'), h(Inp, { id: 'ty-output-path', value: d.outputDir, disabled: d.status !== 'confirm', onChange: e => update({ outputDir: e.target.value }), placeholder: d.mode === 'manual' ? '请输入现有目录的绝对路径' : '留空使用工作台默认输出目录', style: { width: '100%' } }), directoryPickerAvailable() && h(Btn, { className: 'sm', disabled: d.status !== 'confirm', onClick: () => pickExportDirectory('outputDir') }, '选择输出目录')),
                 h('div', { className: 'wb-hint', style: { marginTop: 8, overflowWrap: 'anywhere' } }, d.mode === 'manual' ? '整理副本写入独立批次，不覆盖源文件；xlsm 不支持恢复公式，可仅选格式。' : '默认根目录：' + (hostSync.dir ? hostSync.dir + ' / 导出' : '工作台数据目录 / 导出') + '。导出到独立批次，整理后会替换该批次中下载的工作簿，不另保留原始下载副本。'),
                 h('div', { style: { borderTop: '1px solid var(--dsw-alias-border-l1,#ddd)', marginTop: 14, paddingTop: 12 } }, h('b', null, '处理选项'),
                   d.kind === 'detail' && h('label', { style: { display: 'block', marginTop: 8 } }, h('input', { type: 'checkbox', checked: d.restoreFormulas, disabled: d.status !== 'confirm', onChange: e => update({ restoreFormulas: e.target.checked }) }), ' 恢复公式'),
@@ -7731,6 +7788,11 @@ window.__ModuleLoader__.load({
             '上次扫描：' + lastText + '（' + lastPhase + '）'
             + (st.ocr ? ' · 含 OCR' : '') + (st.error ? ' · ' + st.error : '')),
         ),
+
+        // 依赖告警不放在滚动事件中，避免长扫描后被新事件挤掉。
+        Array.isArray(st.warnings) && st.warnings.length ? h('div', { className: 'wb-alert warn', style: { marginTop: 10 } },
+          h('div', { className: 't' }, '扫描环境提示'),
+          h('div', { className: 'b' }, st.warnings.map((warning, i) => h('div', { key: i }, warning)))) : null,
 
         // ---- 进度
         (running || st.phase === 'error' || st.walk) ? h('div', { className: 'wb-sec' },
@@ -9465,6 +9527,53 @@ window.__ModuleLoader__.load({
       );
     }
 
+    // ---------- 环境自检清单：逐项给出状态与可操作引导 ----------
+    function EnvChecklist({ diag, onRefresh, onFix, fixBusy }) {
+      const ROWS = [
+        { key: 'python', title: 'Python + openpyxl（表格导出后处理）' },
+        { key: 'opencli', title: 'OpenCLI（浏览器通道 / 抓取）' },
+        { key: 'tycpv', title: 'tycpv 天源 CLI（导出与登录）' },
+        { key: 'scanner', title: '扫描解析依赖（Word/Excel/PDF）' },
+      ];
+      const block = key => (diag && diag[key]) || null;
+      const guideLine = key => {
+        const b = block(key); if (!b || !b.guidance) return null;
+        return h('div', { className: 'wb-hint', style: { marginTop: 4 } }, b.guidance);
+      };
+      const metaLine = key => {
+        const b = block(key); if (!b) return null;
+        const bits = [];
+        if (key === 'python' && b.pythonVersion) bits.push('Python ' + b.pythonVersion + (b.openpyxlVersion ? ' · openpyxl ' + b.openpyxlVersion : ''));
+        if (key === 'opencli' && b.bin) bits.push(b.bin);
+        if (key === 'tycpv' && b.binPath) bits.push(b.binPath + (b.authenticated ? ' · 已授权' : ' · 未授权'));
+        if (key === 'scanner' && b.executable) bits.push(b.executable);
+        return bits.length ? h('div', { className: 'wb-hint', style: { marginTop: 2, opacity: 0.85 } }, bits.join(' · ')) : null;
+      };
+      return h('div', { style: { marginBottom: 4 } },
+        ROWS.map(r => {
+          const b = block(r.key);
+          const ok = b && b.ok;
+          return h('div', { key: r.key, style: { display: 'flex', gap: 10, alignItems: 'flex-start', padding: '8px 0', borderTop: '1px solid var(--dsw-alias-border-l1,#e3e6e8)' } },
+            h('span', { className: 'wb-tag ' + (ok ? 'green' : 'warn'), style: { flex: '0 0 auto', marginTop: 1 } }, ok ? '就绪' : '待配置'),
+            h('div', { style: { flex: 1, minWidth: 0 } },
+              h('div', { className: 't' }, r.title),
+              ok ? null : guideLine(r.key),
+              metaLine(r.key),
+            ),
+          );
+        }),
+        (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
+          ? h('p', { className: 'wb-hint', style: { margin: '8px 0 0' } }, '未就绪：' + diag.summary.missing.join('、') + '。补齐后可点「重新检测」。')
+          : null,
+        h('div', { style: { marginTop: 8, display: 'flex', gap: 8, alignItems: 'center' } },
+          h(Btn, { className: 'sm', onClick: onRefresh }, '重新检测'),
+          (diag && diag.summary && diag.summary.missing && diag.summary.missing.some(x => ['Python+openpyxl', 'OpenCLI', '扫描依赖'].includes(x)))
+            ? h(Btn, { className: 'sm', variant: 'pri', disabled: fixBusy, onClick: () => onFix && onFix(['python', 'opencli']) }, fixBusy ? '正在修复…' : '一键修复运行环境')
+            : null,
+        ),
+      );
+    }
+
     // ---------- settings ----------
     function Settings({ s, toast }) {
       // 数据落盘（目录可改，默认 D:\天源评估\个人工作台）
@@ -9539,6 +9648,49 @@ window.__ModuleLoader__.load({
         location.reload();
       };
       const [seedInfo, setSeedInfo] = useState('');
+      // 集中式环境自检：把"缺依赖就报错"变成可操作引导（只探测，不安装、不读凭据）
+      const [envDiag, setEnvDiag] = useState(null);
+      const [envBusy, setEnvBusy] = useState(false);
+      const [envErr, setEnvErr] = useState('');
+      const runEnvDiag = async () => {
+        setEnvBusy(true); setEnvErr(''); setEnvDiag(null);
+        try {
+          const r = await fetch(PREFIX + '/env/diagnostics', { cache: 'no-store' });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+          setEnvDiag(d);
+        } catch (e) { setEnvErr(((e && e.message) || e) || '自检失败'); }
+        finally { setEnvBusy(false); }
+      };
+      useEffect(() => { runEnvDiag(); }, []);
+      // 一键修复：POST /env/fix，只自动补运行环境（python 后处理依赖 + opencli）。
+      const [fixBusy, setFixBusy] = useState(false);
+      const [fixInfo, setFixInfo] = useState('');
+      const runEnvFix = async (targets) => {
+        setFixBusy(true); setFixInfo('');
+        try {
+          const r = await fetch(PREFIX + '/env/fix', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets }),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || (d.ok === false && d.error)) throw new Error(d.error || ('HTTP ' + r.status));
+          if (d.ok) {
+            const missing = [];
+            if (d.python && !d.python.ok) missing.push('Python');
+            if (d.opencli && !d.opencli.ok) missing.push('OpenCLI');
+            if (missing.length) { setFixInfo('部分已尝试，但 ' + missing.join('、') + ' 仍未就绪，请查看提示。'); toast('修复未完全成功', 'warn'); }
+            else { setFixInfo('运行环境已就绪。'); toast('运行环境修复完成', 'ok'); }
+            await runEnvDiag();
+          } else {
+            setFixInfo('修复失败：' + ((d.error) || '未知错误'));
+            toast('修复失败', 'danger');
+          }
+        } catch (e) {
+          setFixInfo('修复失败：' + ((e && e.message) || e));
+          toast('修复失败：' + ((e && e.message) || e), 'danger');
+        }
+        finally { setFixBusy(false); }
+      };
       const reseed = async () => {
         setSeedInfo('正在导入…');
         try {
@@ -9618,6 +9770,17 @@ window.__ModuleLoader__.load({
           h('label', { className: 'wb-hint', style: { display: 'flex', gap: 6, alignItems: 'center' } }, h('input', { type: 'checkbox', checked: s.settings.notify, onChange: ev => patch('settings', x => ({ ...x, notify: ev.target.checked })) }), '浏览器桌面通知'),
           h(Btn, { onClick: () => { if (typeof Notification !== 'undefined' && Notification.permission === 'default') Notification.requestPermission(); } }, '申请通知权限'),
         ),
+        Sub('运行环境自检'),
+        h('div', { className: 'wb-hint', style: { marginBottom: 8 } },
+          '新装后有些功能需要本机环境或登录授权。这里一次性体检并给出怎么补齐，全部就绪即可开箱使用。'),
+        envBusy
+          ? h('p', { className: 'wb-hint' }, '正在检测运行环境…')
+          : envErr
+            ? h('div', { className: 'wb-alert danger', style: { marginBottom: 8 } }, '自检失败：' + envErr + h('br'), h('button', { className: 'wb-btn', type: 'button', onClick: runEnvDiag }, '重试'))
+            : envDiag
+              ? h(EnvChecklist, { diag: envDiag, onRefresh: runEnvDiag, onFix: runEnvFix, fixBusy })
+              : null,
+        fixInfo ? h('p', { className: 'wb-hint', style: { marginTop: 6 } }, fixInfo) : null,
         Sub('内置数据'),
         h('div', { className: 'wb-row', style: { marginBottom: 0 } },
           h(Btn, { variant: 'pri', onClick: reseed }, '重新导入内置考试日历'),
@@ -9985,7 +10148,7 @@ window.__ModuleLoader__.load({
         } }, '重置参数'));
     }
 
-    const DT_REV = 'rev24';
+    const DT_REV = 'rev25';
     // 数据工具的统一取数：宿主未注册该路由时会返回纯文本 "not found"，
     // 直接 r.json() 会抛 Unexpected token 'o'。这里把非 JSON 响应转成可读错误，
     // 页面显示「宿主路由未就绪」而不是一句 JSON 解析异常。
@@ -10025,7 +10188,7 @@ window.__ModuleLoader__.load({
     function DataTools({ toast }) {
       const [sub, setSubRaw] = useState(() => {
         try { return (s.settings.ui && s.settings.ui.subs && s.settings.ui.subs['data-tools']) || 'land'; } catch (e) { return 'land'; }
-      }); // land | anjuke | map | batch | dep | auction | lease
+      }); // land | anjuke | wb58 | map | batch | dep | auction | lease
       const setSub = v => { setSubRaw(v); patch('settings', x => ({ ...x, ui: { ...(x.ui || {}), subs: { ...((x.ui && x.ui.subs) || {}), 'data-tools': v } } })); };
       const [catalog, setCatalog] = useState(null);
       useEffect(() => {
@@ -10037,7 +10200,7 @@ window.__ModuleLoader__.load({
       }, []);
       const subTabs = [
         ['land', '浙江土地市场网'], ['auction', '阿里司法拍卖'], ['lease', '阿里资产租赁'],
-        ['anjuke', '安居客数据'], ['map', '地图基础配置'], ['batch', '表格与底稿工具'], ['dep', '折旧摊销预测'],
+        ['anjuke', '安居客数据'], ['wb58', '58同城'], ['map', '地图基础配置'], ['batch', '表格与底稿工具'], ['dep', '折旧摊销预测'],
       ];
       return h('div', { className: 'wb-card', style: { padding: 16 } },
         h('div', { style: { display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' } },
@@ -10049,6 +10212,7 @@ window.__ModuleLoader__.load({
           sub === 'auction' ? h(DataToolsAuction, { toast }) :
           sub === 'lease' ? h(DataToolsLease, { toast }) :
           sub === 'anjuke' ? h(DataToolsAnjuke, { toast }) :
+          sub === 'wb58' ? h(DataTools58, { toast }) :
           sub === 'batch' ? h(DataToolsBatch, { toast }) :
           sub === 'dep' ? h(DataToolsDep, { toast }) :
           h(DataToolsMap, { toast }));
@@ -10489,6 +10653,141 @@ window.__ModuleLoader__.load({
         h('div', { className: 'wb-card', style: { padding: 12, background: 'var(--wb-surface-2)' } },
           h('h3', { style: { margin: '0 0 6px', fontSize: 13 } }, '当前任务进度与结果'),
           h(DataToolsProgress, { task, onOpen: resultButtons })));
+    }
+
+    // ---- 子面板：58同城分类信息（界面操控与安居客同款） ----
+    const WB58_FALLBACK_LABELS = {
+      changfang: '厂房出租', changfang_zhuanrang: '厂房转让', changfang_sale: '厂房出售', tudi: '土地出租', tudigengdi: '土地耕地',
+      shangpu: '商铺出租', shangpucs: '商铺出售', shengyizr: '生意转让', zhaozu: '写字楼出租', cheku: '车位出租', cangkucf: '仓库出租',
+      ershoufang: '二手房', xinfang: '新房楼盘',
+    };
+    // 13 个分类分属 3 条抓取链路（厂房/土地/商铺等 = fangchan，二手房 = esf，新房 = mfang）
+    function DataTools58({ toast }) {
+      const WB58_DEFAULTS = { city: 'hz', category: 'changfang', pages: '3', autoOpenResult: true, outputDir: '' };
+      const savedRef = useRef(null);
+      if (!savedRef.current) savedRef.current = dtLoadParams('wb58', WB58_DEFAULTS);
+      const saved = savedRef.current;
+      const [city, setCity] = useState(saved.city || 'hz');
+      const [category, setCategory] = useState(saved.category || 'changfang');
+      const [pages, setPages] = useState(saved.pages || '3');
+      const [autoOpenResult, setAutoOpenResult] = useState(saved.autoOpenResult !== false);
+      const [outputDir, setOutputDir] = useState(saved.outputDir || '');
+      const [catalog, setCatalog] = useState(null);
+      const [task, setTask] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const applyDefaults = (next) => {
+        setCity(next.city || 'hz'); setCategory(next.category || 'changfang'); setPages(next.pages || '3');
+        setAutoOpenResult(next.autoOpenResult !== false); setOutputDir(next.outputDir || '');
+      };
+
+      useEffect(() => {
+        // 分类/城市目录来自宿主（与 skill 的 CATEGORIES/CITIES/DISTRICTS 同源），不在前端写死
+        let alive = true;
+        dtJson(DT_PREFIX + '/wb58/catalog', { cache: 'no-store' })
+          .then(({ d }) => { if (alive && d.ok) setCatalog(d); })
+          .catch(() => {});
+        return () => { alive = false; };
+      }, []);
+
+      useEffect(() => {
+        if (!busy) return undefined;
+        const t = setInterval(async () => {
+          try {
+            const { d } = await dtJson(DT_PREFIX + '/wb58/status', { cache: 'no-store' });
+            if (d.task) {
+              setTask(d.task);
+              if (d.task.status !== 'running') {
+                setBusy(false);
+                toast(d.task.status === 'done' ? '58同城采集完成' : '58同城采集失败：' + (d.task.error || d.task.message || ''), d.task.status === 'done' ? undefined : 'danger');
+                const autoPath = d.task.result && d.task.result.excelPath;
+                if (autoOpenResult && d.task.status === 'done' && autoPath) {
+                  fetch(DT_PREFIX + '/open', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ path: autoPath }) }).catch(() => {});
+                }
+              }
+            }
+          } catch { /* 下一轮再试 */ }
+        }, 1500);
+        return () => clearInterval(t);
+      }, [busy, toast]);
+
+      const run = async () => {
+        if (busy) return;
+        if (!city.trim()) { toast('请选择城市或区县', 'warn'); return; }
+        setBusy(true);
+        try {
+          const body = { city: city.trim(), category, pages: Number(pages) || 3, outputDirectory: outputDir.trim() };
+          const r = await fetch(DT_PREFIX + '/wb58/run', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || !d.ok) throw new Error(d.error || d.msg || ('HTTP ' + r.status));
+          toast('已启动58同城采集；列表+详情逐条抓取，200 条约需 5 分钟');
+        } catch (e) {
+          setBusy(false);
+          toast('启动失败：' + ((e && e.message) || e), 'danger');
+        }
+      };
+      const stop = async () => {
+        try { await fetch(DT_PREFIX + '/wb58/stop', { method: 'POST' }); toast('已请求终止任务'); } catch { /* noop */ }
+      };
+
+      const resultButtons = (t) => {
+        const res = t.result || {};
+        return dtOpenButtons([
+          { label: '打开 Excel', path: res.excelPath },
+          { label: '打开 Markdown', path: res.markdownPath },
+          { label: '打开输出目录', path: res.outputDirectory || outputDir, reveal: false },
+        ]);
+      };
+
+      // 分类按链路分组，和 skill 的 kind 对齐：三类 DOM/价格口径完全不同，用户要知道自己选的是哪条链路
+      const groups = [
+        { label: '厂房 / 土地 / 商铺 / 其他房产', items: ['changfang', 'changfang_zhuanrang', 'changfang_sale', 'tudi', 'tudigengdi', 'shangpu', 'shangpucs', 'shengyizr', 'zhaozu', 'cheku', 'cangkucf'] },
+        { label: '二手房（总价+单价口径）', items: ['ershoufang'] },
+        { label: '新房楼盘（参考均价，仅城市级）', items: ['xinfang'] },
+      ];
+      const catLabel = (v) => { const c = catalog && catalog.categories && catalog.categories.find(x => x.value === v); return c ? c.label : (WB58_FALLBACK_LABELS[v] || v); };
+      const cityLabel = (v) => { const c = catalog && (catalog.cities || []).concat(catalog.districts || []).find(x => x.value === v); return c ? c.label : v; };
+
+      return h('div', { style: { display: 'grid', gap: 14, marginTop: 8 } },
+        h('div', { className: 'wb-alert', style: { fontSize: 12 } },
+          '通过内置浏览器（Playwright）抓取 58同城移动版 m.58.com（PC 站有验证码）。列表 + 详情逐条采集，每条详情约 1.2 秒；电话号码为平台加密数据，不会提取。房源描述中的手机号落表前统一脱敏。'),
+        h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' } },
+          h('label', { className: 'wb-label' }, '城市 / 区县（区县为 58 子域名）',
+            h('select', { className: 'wb-select', value: city, onChange: e => setCity(e.target.value) },
+              h('optgroup', { label: '城市' }, (catalog ? catalog.cities : []).map(c => h('option', { key: c.value, value: c.value }, c.label))),
+              h('optgroup', { label: '杭州区县' }, (catalog ? catalog.districts : []).map(c => h('option', { key: c.value, value: c.value }, c.label))),
+              // 不在目录里的 slug 也允许自由输入：skill 明确「slug 只能取自列表页 .con_filter」，不在表里的先试采 1 页
+              !(catalog && [...(catalog.cities || []), ...(catalog.districts || [])].some(c => c.value === city))
+                ? h('option', { value: city }, city + '（自定义）') : null)),
+          h('label', { className: 'wb-label' }, '分类',
+            h('select', { className: 'wb-select', value: category, onChange: e => setCategory(e.target.value) },
+              groups.map(g => h('optgroup', { key: g.label, label: g.label },
+                g.items.map(v => h('option', { key: v, value: v }, catLabel(v)))))),
+          h('label', { className: 'wb-label' }, '页数（每页约 30-200 条，默认 3）',
+            h('input', { className: 'wb-input', style: { width: 90 }, inputMode: 'numeric', value: pages, onChange: e => setPages(e.target.value.replace(/\D/g, '')) }))),
+        h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap' } },
+          h('button', { className: 'wb-btn sm', onClick: () => dtOpenSourceFor('wb58', { city, category }), disabled: !city.trim() }, '打开来源页'),
+          h('span', { className: 'wb-hint', style: { alignSelf: 'center' } }, '来源页：' + cityLabel(city) + ' · ' + catLabel(category))),
+        h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' } },
+          h('label', { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12, cursor: 'pointer' }, title: '采集完成后自动用系统默认程序打开 Excel' },
+            h('input', { type: 'checkbox', checked: autoOpenResult, onChange: e => setAutoOpenResult(e.target.checked) }), '完成后自动打开结果')),
+        h('label', { className: 'wb-label' }, '输出目录（默认：~/Documents/天源评估/个人工作台/数据工具输出/58同城；成果进本次查询命名的子文件夹）',
+          h(DtDirectoryField, { value: outputDir, onChange: setOutputDir, placeholder: '留空使用默认目录' })),
+        h('div', { style: { display: 'flex', gap: 8 } },
+          h('button', { className: 'wb-btn', onClick: run, disabled: busy }, busy ? '任务进行中…' : '开始采集'),
+          h(DtParamButtons, {
+            paramKey: 'wb58',
+            snapshot: { city, category, pages, autoOpenResult, outputDir },
+            defaults: WB58_DEFAULTS,
+            onApply: applyDefaults,
+            toast,
+          }),
+          busy ? h('button', { className: 'wb-btn sm', onClick: stop }, '终止任务') : null),
+        h('div', { className: 'wb-card', style: { padding: 12, background: 'var(--wb-surface-2)' } },
+          h('h3', { style: { margin: '0 0 6px', fontSize: 13 } }, '当前任务进度与结果'),
+          h(DataToolsProgress, { task, onOpen: resultButtons })),
+        task && task.result && task.result.logs && task.result.logs.length ? h('details', { style: { marginTop: 4 } },
+          h('summary', { className: 'wb-hint', style: { cursor: 'pointer' } }, '采集日志（质量汇总 / 区县校验 / 跨区提示）'),
+          h('pre', { style: { overflow: 'auto', maxHeight: 200, padding: 8, background: 'var(--wb-surface-2)', borderRadius: 6, fontSize: 11, whiteSpace: 'pre-wrap' } }, task.result.logs.join('\n'))) : null));
     }
 
     // ---- 阿里司法拍卖（省市区联动 + 工具箱同款参数） ----
@@ -12741,6 +13040,7 @@ window.__ModuleLoader__.load({
 
     const inject = ['slots', 'locale', 'layout'];
     function apply(ctx) {
+      appCtx = ctx;
       workspacePicker = null;
       if (typeof ctx.get === 'function') { try { const s = ctx.get('uiWorkspace'); if (s && typeof s.pickDirectory === 'function') workspacePicker = s; } catch (_) {} }
       rightBar = null;

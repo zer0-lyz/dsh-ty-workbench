@@ -10,8 +10,7 @@ import { delimiter, join } from 'node:path';
 //      否则 'C:\\Windows;D:\\tycpv' 会被盘符里的冒号切成 'C' 和 '\\Windows;D' 两段。
 //   2. Windows 的可执行体带扩展名（tycpv.cmd / .exe），裸名 tycpv 不存在，
 //      要按 PATHEXT 逐个展开。
-//   3. Node 20+ 出于 CVE-2024-27980 不再允许直接 spawn .cmd/.bat（EINVAL），
-//      必须经 cmd.exe /c 转一层。
+//   3. Node 20+ 不允许直接 spawn .cmd/.bat。登录保留原有固定参数兼容；导出拒绝动态参数经 cmd.exe 转发。
 //   4. token.secret.json 的 provider 在 Windows 是 'windows-dpapi'（不是 'plain-file'），
 //      密文由本机 DPAPI 加密，Node 侧解不出明文，不能再用 base64url 解码判断有效性。
 const WIN = process.platform === 'win32';
@@ -47,19 +46,26 @@ function defaultDirs() {
   return ['/usr/local/bin', '/opt/homebrew/bin', join(home, '.local', 'bin'), '/usr/bin'];
 }
 
+// 显式覆盖 → 调用方路径 → 常见目录 → PATH；认证与导出共用同一发现逻辑。
+export function findTycpv(paths = null) {
+  const out = [];
+  if (process.env.TYCPV_BIN) out.push(process.env.TYCPV_BIN);
+  if (Array.isArray(paths)) out.push(...paths);
+  for (const dir of defaultDirs()) out.push(...expandDir(dir));
+  for (const dir of String(process.env.PATH || '').split(delimiter).filter(Boolean)) out.push(...expandDir(dir));
+  return out.find(isFile) || '';
+}
+
+// cmd.exe 会重新解析元字符；尚无可靠的通用参数转义，拒绝执行批处理。
+export function assertSafeTycpv(bin, platform = process.platform) {
+  if (platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) {
+    throw new Error('出于参数注入安全限制，暂不支持执行 Windows .cmd/.bat 版 tycpv；请使用可信的原生可执行文件');
+  }
+}
+
 export function createCliAuth({ home = homedir(), spawnProcess = spawn, paths = null, open = null } = {}) {
   let child = null, state = 'idle', reason = '', timer = null, output = '', authUrl = '';
-
-  // 显式覆盖 TYCPV_BIN → 调用方传入 → 常见目录 → PATH，按顺序取第一个真实存在的文件
-  function candidates() {
-    const out = [];
-    if (process.env.TYCPV_BIN) out.push(process.env.TYCPV_BIN);
-    if (Array.isArray(paths)) out.push(...paths);
-    for (const dir of defaultDirs()) out.push(...expandDir(dir));
-    for (const dir of String(process.env.PATH || '').split(delimiter).filter(Boolean)) out.push(...expandDir(dir));
-    return out;
-  }
-  const binary = () => candidates().find(isFile) || '';
+  const binary = () => findTycpv(paths);
 
   // 读取本地凭据；不返回任何密文或明文 token
   function readCredential() {
@@ -131,7 +137,7 @@ export function createCliAuth({ home = homedir(), spawnProcess = spawn, paths = 
   }
 
   function launch(bin) {
-    // .cmd/.bat 必须经 cmd.exe，直接 spawn 会被 Node 拒绝（EINVAL）
+    // 授权只传固定的 login 参数；保留 Windows 现有 .cmd 登录兼容。
     const isBatch = WIN && /\.(cmd|bat)$/i.test(bin);
     const cmd = isBatch ? (process.env.ComSpec || 'cmd.exe') : bin;
     const args = isBatch ? ['/c', bin, 'login'] : ['login'];
@@ -145,7 +151,7 @@ export function createCliAuth({ home = homedir(), spawnProcess = spawn, paths = 
     // 即使文件存在也交给 CLI 自己验证远端状态，避免损坏或失效凭据阻止重新授权。
     state = 'starting'; reason = ''; output = ''; authUrl = '';
     try { child = launch(bin); }
-    catch (_) { state = 'failed'; reason = '无法启动 CLI 授权，请在终端运行 tycpv login'; return { ok: false, ...localStatus() }; }
+    catch (error) { state = 'failed'; reason = /参数注入安全限制/.test(String(error.message)) ? error.message : '无法启动 CLI 授权，请在终端运行 tycpv login'; return { ok: false, ...localStatus() }; }
     const active = child;
     const onData = chunk => {
       output = (output + String(chunk)).slice(-32768);

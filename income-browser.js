@@ -14,8 +14,7 @@
 //   - 页面脚本里不读、不打印 cookie/token。
 
 import { spawn } from 'node:child_process';
-import { existsSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { readFileSync } from 'node:fs';
 import { join, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -24,13 +23,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 // 所以 ROOT 就是 HERE 本身，不要像 scripts/income-draft.mjs 那样再 dirname 一次。
 const ROOT = HERE;
 
-const OPENCLI_CANDIDATES = [
-  join(homedir(), '.npm-global', 'bin', 'opencli'),
-  join(homedir(), '.local', 'bin', 'opencli'),
-  '/opt/homebrew/bin/opencli',
-  '/usr/local/bin/opencli',
-  'opencli',
-];
+import { resolveOpencliBin, opencliInvocation } from './opencli-discovery.js';
 
 const SESSION = 'dsh-income';          // 与报告导出会话分开，避免互相抢当前标签页
 const TY_ORIGIN = 'https://excel.zhrdc.net';
@@ -40,19 +33,12 @@ const INCOME_PATH = '/ty/operation';
 const READ_COMMANDS = new Set(['groups', 'config', 'predict', 'verify']);
 const WRITE_COMMANDS = new Set(['seed', 'history', 'fix-root']);
 
-function resolveOpencliBin() {
-  for (const p of OPENCLI_CANDIDATES) {
-    try { if (p === 'opencli' || existsSync(p)) return p; } catch { /* 继续 */ }
-  }
-  return null;
-}
-
 function runOpencli(args, { timeout = 60000, bin } = {}) {
   return new Promise((resolve) => {
     const exe = bin || resolveOpencliBin();
     if (!exe) { resolve({ code: -1, stdout: '', stderr: 'OPENCLI_NOT_FOUND' }); return; }
     let child;
-    try { child = spawn(exe, args, { stdio: ['ignore', 'pipe', 'pipe'] }); }
+    try { const invocation = opencliInvocation(exe, args); child = spawn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) }); }
     catch (e) { resolve({ code: -1, stdout: '', stderr: String(e && e.message || e) }); return; }
     let stdout = '', stderr = '', settled = false;
     const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
@@ -237,10 +223,22 @@ export async function runIncomeCommand({ command, projectId, companyId, groupId,
     await runOpencli(['browser', SESSION, 'wait', 'time', '1'], { timeout: 15000, bin });
   }
 
-  const href = String((await runOpencli(['browser', SESSION, 'eval', 'location.href'], { timeout: 30000, bin })).stdout || '').trim();
+  const location = await runOpencli(['browser', SESSION, 'eval', 'location.href'], { timeout: 30000, bin });
+  if (location.code !== 0) {
+    const e = new Error('无法确认页面地址：' + String(location.stderr || location.stdout || '').slice(0, 240));
+    e.code = 'EVAL_FAILED';
+    throw e;
+  }
+  const href = String(location.stdout || '').trim();
   if (href.indexOf('auth.zhrdc.net') >= 0) {
     const e = new Error('浏览器被重定向到天源登录页，请先在 Chrome 登录天源');
     e.code = 'NOT_LOGGED_IN';
+    throw e;
+  }
+
+  if (!href.startsWith(`${TY_ORIGIN}${INCOME_PATH}/${projectId}/${companyId}/`)) {
+    const e = new Error('无法确认当前收益法页面属于指定项目和公司');
+    e.code = 'WRONG_PAGE';
     throw e;
   }
 

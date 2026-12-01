@@ -14,8 +14,22 @@
 
 1. **DeepSeek Harness 桌面版**（macOS / Windows 均可；Windows 为原始目标平台，macOS 已适配）。
 2. **Node.js ≥ 20**（DSH 自带运行时即可跑插件；开发期语法检查用任意本地 node）。
-3. **Python 3.10+**（仅股票/知识库/文档解析模块需要；插件优先使用 `~/.dsh/workbench-venv` 专用虚拟环境，缺失时回退 `python3`）。推荐安装：`PyYAML PyMuPDF xlrd python-docx openpyxl pandas akshare baostock efinance tushare`。
-4. **天源 CLI `tycpv`**（可选）：只影响天源导出/导入功能；没有它其余模块照常工作。天源是商业内网系统，**本仓库不包含也不需要**其访问凭据。
+3. **Python 3.10+**：表格导出后处理、股票、知识库和文档解析等功能需要；表格处理还需要 `openpyxl`。插件不会随安装自动安装 Python 或 Python 包。导出会检测指定解释器、工作台虚拟环境、可用的 DSH 内置运行时及 PATH；每个候选都会检查版本和 `openpyxl`，不存在时继续尝试其他候选。Windows 虚拟环境使用 `Scripts/python.exe`，DSH 运行时的 Windows 布局尚需实机验证。其他模块的依赖不完全相同。
+4. **导出整理脚本**：插件包含 MIT 授权的公式恢复和明细表/申报表打印格式脚本作为备用。为保持已有用户的行为，插件优先使用配置的脚本、已有工具箱或历史安装目录中的完整脚本树；也可通过 `TIANYUAN_PRINT_SKILLS_DIR` 指定。随包脚本与部分旧安装版并不完全相同，复杂模板和宏需另行核验。仅勾选格式时不需要公式恢复脚本。
+5. **天源 CLI `tycpv`**：自动导出等 CLI 功能需要单独安装并授权；天源 MCP 授权与 CLI 授权相互独立。本仓库不包含访问凭据。Windows 导出目前拒绝 `.cmd`/`.bat` 形式，需可信的原生可执行文件；固定参数登录保留原有兼容，均尚待 Windows 实机验收。
+6. **OpenCLI 浏览器通道**：依赖浏览器的功能需要 OpenCLI、运行中的 daemon、浏览器扩展及用户自己的登录态；安装插件本身不能替代登录、授权或验证码。
+
+#### 功能依赖与限制
+
+| 功能 | 额外依赖或当前限制 |
+| --- | --- |
+| 明细表／申报表自动导出整理 | 天源 CLI 和授权；本地 Python 及 `openpyxl`；脚本随包提供兜底。 |
+| 本地 Word 解析及报告正文格式 | 对应解释器中的 `python-docx`；报告表格格式还需要外部表格格式脚本及其依赖。 |
+| 旧版 `.xls` 表格、PDF 解析 | 分别需要 `xlrd`、`PyMuPDF`（`fitz`）；不能仅凭 `openpyxl` 可用判定它们可用。 |
+| 工具箱的行政区划、表格格式、折旧预测等 | 对应外部工具箱脚本尚未随插件提供；地图服务还需要用户自己的凭据。 |
+| 安居客、拍卖、租赁采集；车辆权证上传 | 当前是未实现的占位接口，不会因为配置依赖而自动可用。 |
+
+请在隔离的 Python 虚拟环境中管理缺失依赖，不要修改 DSH 的共享内置运行时；插件不会自动安装包。具体外部服务授权、网络、浏览器登录和验证码仍须由用户处理。
 
 ### 本地开发工作流
 
@@ -46,7 +60,7 @@ node --check index.js && node --check client.js
 | `tysync.js` | 天源网页表单同步引擎（ego 浏览器驱动，含回读校验） |
 | `store.js` / `library.js` / `archive.js` | 数据落盘 / 归档库 / 知识库根 |
 | `vehicle_cert.py` | 车辆权证识别归档：行驶证/登记证/里程表 → markdown → 按车牌归档 → 权证信息表（含 `stage` 整理待上传副本） |
-| `vehicle-upload.js` | 权证索引上传：opencli 驱动 Chrome → 附件上传 → 分类保存 → 回写单元格 |
+| `vehicle-upload.js` | 权证上传接口占位实现，真实上传尚未实现，不应视为可用 |
 | `*.py` | 知识库扫描、文档解析、股权/财务导入 |
 
 ### 协作约定
@@ -97,6 +111,8 @@ python vehicle_cert.py ocr --test <图片路径 或 b64:<base64后的路径>>  #
 ```
 
 ### 上传权证到天源底稿（权证索引）
+
+> **当前状态：尚未实现。** 随包 `vehicle-upload.js` 是返回失败的占位实现；下面的流程和接口记录仅供后续开发参考，不能作为现版本可用功能使用。
 
 把归档好的行驶证 / 登记证按车牌写进天源「资产基础法底稿 → 车辆」的**权证索引**列。天源没有开放上传接口，模块驱动本机 Chrome（`opencli`，session `dsh-vehicle`）真实操作页面：自动导航到该科目页 → 等页面自己拿到编辑锁 → 逐份上传 → 一次性保存。
 
@@ -511,7 +527,7 @@ python vehicle_cert.py ocr --test <图片路径 或 b64:<base64后的路径>>  #
 - 扫描版 PDF 标记 `scanned`，无文字层时 `text=false` + `note`；勾选 OCR 后由 MinerU 补 Markdown 并回填。
 - 图片、压缩包、老 `.doc`（OLE 二进制）只进文件清单，仅能按文件名检索。
 - 单文件 >300MB 跳过抽取；PDF 最多读 200 页；Excel 每表最多 4000 行。
-- Python 依赖 `python-docx` / `openpyxl` / `xlrd` / `PyMuPDF`。宿主会依次尝试 `DSH_PYTHON` 环境变量、`python`、`py -3`、`python3`；都找不到时扫描会明确报错而不是静默失败。
+- 不同格式分别依赖 `python-docx` / `openpyxl` / `xlrd` / `PyMuPDF`。宿主依次检查 `DSH_PYTHON`、工作台虚拟环境、依赖完整的 DSH 内置运行时、Windows 的 `py -3` 和系统 Python；旧候选依赖不完整时会提示部分格式可能不可用。所有解释器均不可用时扫描报错，不会自动安装依赖。
 
 ### 排障：怎么确认运行中的进程加载了新代码
 

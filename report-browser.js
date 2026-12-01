@@ -12,35 +12,13 @@
 //  4. 单项失败不影响其余项，最终 ok 仅当全部成功。
 
 import { spawn } from 'node:child_process';
-import { existsSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { join } from 'node:path';
 
-const OPENCLI_CANDIDATES = [
-  join(homedir(), '.npm-global', 'bin', 'opencli'),
-  join(homedir(), '.local', 'bin', 'opencli'),
-  '/opt/homebrew/bin/opencli',
-  '/usr/local/bin/opencli',
-  'opencli',
-];
+import { resolveOpencliBin, opencliInvocation } from './opencli-discovery.js';
+export { resolveOpencliBin } from './opencli-discovery.js';
 
 const SESSION = 'dsh-report';
 const TY_ORIGIN = 'https://excel.zhrdc.net';
 const TYPE_LABEL = { 1: '评估报告', 2: '评估说明', 3: '长投说明' };
-
-/** 找可用的 opencli 可执行文件；找不到返回 null。 */
-export function resolveOpencliBin() {
-  for (const p of OPENCLI_CANDIDATES) {
-    try {
-      if (p === 'opencli' || existsSync(p)) {
-        // 'opencli' 这一项交给 PATH 解析，其余要求文件真实存在
-        if (p === 'opencli') return p;
-        return p;
-      }
-    } catch { /* 继续找下一个 */ }
-  }
-  return null;
-}
 
 /** 执行一次 opencli 命令，返回 { code, stdout, stderr }。 */
 export function runOpencli(args, { timeout = 60000, bin } = {}) {
@@ -49,7 +27,8 @@ export function runOpencli(args, { timeout = 60000, bin } = {}) {
     if (!exe) { resolve({ code: -1, stdout: '', stderr: 'OPENCLI_NOT_FOUND' }); return; }
     let child;
     try {
-      child = spawn(exe, args, { stdio: ['ignore', 'pipe', 'pipe'] });
+      const invocation = opencliInvocation(exe, args);
+      child = spawn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) });
     } catch (e) {
       resolve({ code: -1, stdout: '', stderr: String(e && e.message || e) });
       return;
@@ -107,8 +86,14 @@ export async function ensureBound({ bin } = {}) {
   if (st.code === 0 && /^https?:\/\//.test(String(st.stdout || '').trim())) {
     return { ok: true, url: String(st.stdout).trim().split('\n')[0], owned: true };
   }
-  // 会话还没有页面：确认 opencli + 浏览器可用（doctor 只在失败时才有意义，这里用 open 探）
-  if (!resolveOpencliBin()) {
+  // A missing executable or timeout is not an unbound session.
+  if (st.code === -1 || st.code === -2) {
+    const err = new Error(st.stderr.includes('OPENCLI_NOT_FOUND') || /ENOENT/.test(st.stderr) ? 'NO_OPENCLI' : 'BRIDGE_DISCONNECTED');
+    err.detail = String(st.stderr || '无法检查浏览器会话').slice(0, 240);
+    throw err;
+  }
+  // 会话还没有页面：随后由 open 确认浏览器是否可用。
+  if (!bin && !resolveOpencliBin()) {
     const err = new Error('NO_OPENCLI');
     err.detail = '未找到 opencli（浏览器通道）';
     throw err;
@@ -209,11 +194,11 @@ async function recoverBridge({ bin } = {}) {
 export async function bridgeHealth({ bin } = {}) {
   const d = await runOpencli(['doctor'], { timeout: 15000, bin });
   const out = String(d.stdout || '') + String(d.stderr || '');
-  if (/\[OK\] Extension: connected/i.test(out)) return { ok: true };
+  if (d.code === 0 && /\[OK\] Extension: connected/i.test(out)) return { ok: true };
   if (/\[MISSING\] Extension: not connected/i.test(out) || /not connected/i.test(out)) {
     return { ok: false, detail: '扩展未连接到 opencli daemon' };
   }
-  return { ok: d.code === 0, detail: out.trim().slice(0, 200) };
+  return { ok: false, detail: out.trim().slice(0, 200) || '无法确认扩展连接状态' };
 }
 
 /** 手动触发一次自愈（供「重新连接浏览器」按钮用），绕过冷却窗口。 */

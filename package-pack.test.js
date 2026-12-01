@@ -9,6 +9,12 @@ import { spawnSync } from 'node:child_process';
 const root = dirname(fileURLToPath(import.meta.url));
 const required = [
   'vehicle-upload.js', 'folder-template.js', 'vehicle_cert.py',
+  'print-scripts.js', 'python-environment.js', 'opencli-discovery.js',
+  'environment-diagnostics.js', 'fix-environment.js',
+  'resources/print-format-skills/LICENSE',
+  'resources/print-format-skills/asset-link-restore/scripts/restore_links.py',
+  'resources/print-format-skills/appraisal-detail-print-format/scripts/adjust_appraisal_detail_print.py',
+  'resources/print-format-skills/appraisal-declaration-print-format/scripts/adjust_appraisal_declaration_print.py',
   'footer_workbook.py', 'fill_print_height.py', 'safe_fill_rows.py',
   'safe_print_rows.py', 'row_plan.py', 'uno_row_apply.py',
   'tools/uno_bridge/row_bridge.py', 'tools/uno_bridge/RowBridge.java', 'scripts/check.mjs',
@@ -45,6 +51,14 @@ test('actual npm tarball contains runtime dependencies and runs isolated check',
     assert.equal(manifest.exports['./package.json'], './package.json');
     const check = run('npm', ['run', 'check'], { cwd: pkg, env });
     assert.match(check, /自检通过/);
+    const resolverEnv = { ...env, TIANYUAN_PRINT_SKILLS_DIR: join(pkg, 'resources', 'print-format-skills'), DSH_DT_TOOLBOX: '', TIANYUAN_RUNTIME_DIR: '', LOCALAPPDATA: '' };
+    run(process.execPath, ['--input-type=module', '-e', `
+      import { resolvePrintScripts } from './print-scripts.js';
+      import { realpathSync } from 'node:fs';
+      import { sep } from 'node:path';
+      const result = await resolvePrintScripts({ kind: 'declare', restore: true, format: true, home: process.env.HOME, packageDir: process.cwd() });
+      if (!realpathSync(result.root).startsWith(realpathSync(process.cwd()) + sep)) throw new Error('unexpected non-package resource: ' + result.root);
+    `], { cwd: pkg, env: resolverEnv });
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

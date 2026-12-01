@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { join, basename, dirname } from 'node:path';
 import { archiveReportBaseline } from './report-baseline.js';
-import { listBaselines, compareUpload, compareAgainstLive } from './report-compare-service.js';
+import { listBaselines, compareUpload, compareAgainstLive, reportPythonCandidates } from './report-compare-service.js';
 import { buildOnlineSnapshot } from './report-online-snapshot.js';
 
 async function setup(t) {
@@ -34,6 +34,29 @@ test('verified listing and local comparison', async t => {
   assert.equal(result.ok, true); assert.equal(result.readOnly, true); assert.equal(result.writebackSupported, false);
   assert.equal(result.changes.length, 1);
   assert.ok(!(await readdir(join(f.root, '.report-baselines'))).some(x => x.startsWith('.compare-')));
+});
+
+test('Python candidate priority includes configured and Windows bundled interpreters', () => {
+  const candidates = reportPythonCandidates({ platform: 'win32', home: '/home/test', cwd: '/project', env: { DSH_WORKBENCH_PYTHON: '/custom/python.exe', DSH_HOME: '/dsh' } });
+  assert.equal(candidates[0], '/custom/python.exe');
+  assert.ok(candidates.includes(join('/dsh', 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python', 'python.exe')));
+  assert.deepEqual(candidates.slice(-2), ['python.exe', 'python3.exe']);
+});
+
+test('comparison accepts standard-library-only Python and falls back from missing override', async t => {
+  const f = await setup(t);
+  const previous = { ...process.env };
+  t.after(() => { for (const key of ['DSH_WORKBENCH_PYTHON', 'WORKBENCH_PYTHON', 'PYTHON', 'PYTHONNOUSERSITE', 'PYTHONPATH']) {
+    if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
+  } });
+  process.env.DSH_WORKBENCH_PYTHON = join(f.root, 'missing executable');
+  process.env.WORKBENCH_PYTHON = 'python3';
+  process.env.PYTHONNOUSERSITE = '1';
+  await writeFile(join(f.root, 'openpyxl.py'), 'raise ImportError("not installed")\n');
+  process.env.PYTHONPATH = f.root;
+  const result = await compareUpload({ rootDir: f.root, baselineId: f.baselineId, filename: 'a.docx', base64: f.base64 });
+  assert.equal(result.ok, true);
+  assert.equal(result.changes.length, 1);
 });
 
 test('rejects traversal and upload file limits', async t => {

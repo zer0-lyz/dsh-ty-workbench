@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { isAbsolute, join, basename, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { homedir } from 'node:os';
 import { buildOnlineSnapshot } from './report-online-snapshot.js';
 import { verifyOnlineFull, FULL_FILE } from './report-online-full.js';
 import { locateCandidate, collectLocatableBlocks, stripNumberingPrefix } from './report-node-mapper.js';
@@ -167,9 +168,43 @@ export async function listBaselines({ rootDir, projectId } = {}) {
   return items.sort((a, b) => b.createdAt.localeCompare(a.createdAt) || a.id.localeCompare(b.id));
 }
 
-function runDiff(baseline, modified) {
+// report-diff uses only the Python standard library, not the workbench's openpyxl.
+export function reportPythonCandidates({ env = process.env, platform = process.platform, home = homedir(), cwd = process.cwd() } = {}) {
+  const win = platform === 'win32';
+  const venv = dir => join(dir, win ? 'Scripts' : 'bin', win ? 'python.exe' : 'python3');
+  const runtime = join(env.DSH_HOME || join(home, '.dsh'), 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python');
+  return [...new Set([
+    env.DSH_WORKBENCH_PYTHON, env.WORKBENCH_PYTHON, env.PYTHON,
+    venv(join(home, '.dsh', 'workbench-venv')),
+    env.VIRTUAL_ENV && venv(env.VIRTUAL_ENV), venv(join(cwd, '.venv')),
+    ...(win ? [join(runtime, 'python.exe'), join(runtime, 'Scripts', 'python.exe')] : [join(runtime, 'bin', 'python3')]),
+    ...(win ? ['python.exe', 'python3.exe'] : ['python3', 'python']),
+  ].filter(value => typeof value === 'string' && value.trim()).map(value => value.trim()))];
+}
+
+function probeReportPython(executable) {
+  return new Promise(resolve => {
+    let child, timer, done = false, output = 0;
+    const finish = ok => { if (done) return; done = true; clearTimeout(timer); resolve(ok); };
+    try {
+      child = spawn(executable, ['-c', 'import sys,zipfile,xml.parsers.expat,json,bisect,collections; sys.exit(0 if sys.version_info >= (3, 6) else 1)'],
+        { windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
+    } catch { finish(false); return; }
+    timer = setTimeout(() => { child.kill(); finish(false); }, 2000);
+    child.stdout.on('data', chunk => { output += chunk.length; if (output > 1024) { child.kill(); finish(false); } });
+    child.on('error', () => finish(false));
+    child.on('close', code => finish(code === 0));
+  });
+}
+
+async function runDiff(baseline, modified) {
+  let executable;
+  for (const candidate of reportPythonCandidates()) {
+    if (await probeReportPython(candidate)) { executable = candidate; break; }
+  }
+  if (!executable) throw new Error('comparison engine failed to start: no usable Python 3 (set DSH_WORKBENCH_PYTHON)');
   return new Promise((resolve, reject) => {
-    const child = spawn('python3', [ENGINE], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(executable, [ENGINE], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let output = [], size = 0, errorSize = 0, failure;
     const fail = message => { if (!failure) { failure = new Error(message); child.kill('SIGKILL'); } };
     const timer = setTimeout(() => fail('comparison timed out'), TIMEOUT_MS);

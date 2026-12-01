@@ -1,9 +1,11 @@
 import { spawn } from 'node:child_process';
-import { readdirSync, readFileSync, writeFileSync, mkdirSync, existsSync, statSync, copyFileSync, renameSync, rmSync } from 'node:fs';
+import { readdirSync, readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, statSync, copyFileSync, renameSync, rmSync, constants } from 'node:fs';
 import { join, dirname, isAbsolute, resolve, basename, extname } from 'node:path';
 import { homedir } from 'node:os';
+import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { openShell } from './opener.js';
+import { diagnosePythonEnvironmentAsync } from './python-environment.js';
 
 /**
  * 数据工具宿主半侧：/api/workbench/dt/*
@@ -19,7 +21,7 @@ import { openShell } from './opener.js';
  * 不用 404 假装能用。
  */
 
-const DT_REV = 'rev24';
+const DT_REV = 'rev25';
 
 function json(data, status) {
   const body = JSON.stringify(data === undefined ? null : data);
@@ -524,7 +526,109 @@ function landRun(body) {
   return { ok: true, started: true, request };
 }
 
-// ---------- 通用 Python 单文件任务（表格/底稿工具） ----------
+// ---------- 58同城分类信息（playwright，宿主只负责行协议与任务表） ----------
+const WB58_KEY = 'wb58';
+// 与 skill 的 CATEGORIES 一一对应：宿主侧做白名单校验，未知分类不让进到 python
+const WB58_CATEGORIES = {
+  changfang: '厂房出租', changfang_zhuanrang: '厂房转让', changfang_sale: '厂房出售',
+  tudi: '土地出租', tudigengdi: '土地耕地',
+  shangpu: '商铺出租', shangpucs: '商铺出售', shengyizr: '生意转让',
+  zhaozu: '写字楼出租', cheku: '车位出租', cangkucf: '仓库出租',
+  ershoufang: '二手房', xinfang: '新房楼盘',
+};
+const WB58_CITIES = {
+  hz: '杭州', jinan: '济南', qingdao: '青岛', yantai: '烟台', linyi: '临沂', lanshan: '兰山',
+  tancheng: '郯城', pizhou: '邳州',
+};
+// 区县走 m.58.com 子域名；新房只有城市级入口（skill 内部会把区县换成母城市后置过滤）
+const WB58_DISTRICTS = {
+  gongshu: '杭州拱墅', binjiang: '杭州滨江', xihuqu: '杭州西湖', hzshangcheng: '杭州上城', xiaoshan: '杭州萧山',
+};
+
+function wb58RequestFromBody(body) {
+  const b = body && typeof body === 'object' ? body : {};
+  const city = String(b.city || '').trim();
+  if (!city) throw new Error('请选择城市或区县');
+  if (!/^[a-z0-9]{1,24}$/.test(city)) throw new Error('城市/区县代码只能是字母数字');
+  const category = String(b.category || 'changfang').trim();
+  if (!WB58_CATEGORIES[category]) throw new Error('不支持的分类：' + category);
+  const pages = Math.max(1, Math.min(50, Number(b.pages) || 3));
+  const outputDirectory = ensureDir(b.outputDirectory) || ensureDir(defaultOutputDir('58同城'));
+  if (!outputDirectory) throw new Error('无法创建输出目录');
+  return { city, category, pages, outputDirectory };
+}
+
+function wb58Run(body) {
+  const running = tasks.get(WB58_KEY);
+  if (running && running.status === 'running') return { ok: false, error: '已有58同城采集任务在运行中' };
+  const root = toolboxRoot();
+  if (!root) return { ok: false, error: '未找到评估工具箱安装目录，58同城采集不可用' };
+  const script = join(root, 'skills', '58-crawler', 'wb58_runner.py');
+  if (!existsSync(script)) return { ok: false, error: '缺少采集脚本：' + script };
+
+  let request;
+  try { request = wb58RequestFromBody(body); }
+  catch (e) { return { ok: false, error: String((e && e.message) || e) }; }
+
+  const task = newTask(WB58_KEY);
+  task.message = '正在启动采集进程…';
+  pushProgress(task, { kind: 'progress', message: '输出目录：' + request.outputDirectory });
+
+  const started = spawnLines(pythonBin(), ['-X', 'utf8', '-u', script, '--request-json', JSON.stringify(request)], {
+    cwd: dirname(script),
+    env: { ...process.env, PYTHONIOENCODING: 'utf-8' },
+  });
+  if (!started.ok) {
+    finishTask(task, 'failed', { reason: '无法启动采集进程：' + started.error });
+    return { ok: false, error: started.error };
+  }
+  task.handle = started.handle;
+  let finalPayload = null;
+  collectLines(started.handle, (text) => {
+    if (text.startsWith('TY58_PROGRESS:')) {
+      // ESM 模块是严格模式：未声明的赋值会抛 ReferenceError，被下面 catch 吞掉后进度行就静默丢了
+      let p;
+      try { p = JSON.parse(text.slice('TY58_PROGRESS:'.length)); } catch (e) { return; }
+      task.percent = Math.max(task.percent, Number(p.percent) || 0);
+      if (p.message) task.message = String(p.message);
+      pushProgress(task, { kind: 'progress', message: String(p.message || ''), fetched: p.fetched, written: p.written });
+      return;
+    }
+    if (text.startsWith('TY58_RESULT:')) {
+      try { finalPayload = JSON.parse(text.slice('TY58_RESULT:'.length)); } catch (e) { finalPayload = { ok: false, reason: '采集结果解析失败' }; }
+      return;
+    }
+    if (text) pushProgress(task, { kind: 'progress', message: text });
+  }).then((exit) => {
+    task.handle = null;
+    if (task.stopRequested) { finishTask(task, 'failed', { reason: '任务已被终止' }); return; }
+    if (!exit.ok) { finishTask(task, 'failed', { reason: '采集进程异常：' + exit.error }); return; }
+    if (!finalPayload) {
+      finishTask(task, 'failed', { reason: exit.code === 0 ? '采集进程未返回结果（TY58_RESULT 缺失）' : '采集进程失败，退出码 ' + exit.code });
+      return;
+    }
+    const result = {
+      excelPath: finalPayload.excelPath || '',
+      markdownPath: finalPayload.markdownPath || '',
+      outputDirectory: finalPayload.outputDirectory || request.outputDirectory,
+      count: finalPayload.count,
+      cityName: finalPayload.cityName,
+      catName: finalPayload.catName,
+      logs: Array.isArray(finalPayload.logs) ? finalPayload.logs : [],
+    };
+    if (finalPayload.ok) {
+      finishTask(task, 'done', { percent: 100, message: '已采集 ' + (result.count || 0) + ' 条', result });
+    } else {
+      finishTask(task, 'failed', {
+        percent: finalPayload.percent,
+        reason: String(finalPayload.reason || finalPayload.errorCode || '采集失败'),
+        result,
+      });
+    }
+  });
+
+  return { ok: true, started: true, request };
+}
 const BATCH_TOOLS = {
   'table-format': { script: ['table-format', 'scripts', 'format_word_tables.py'], suffix: '-表格设置', accept: ['.docx'] },
   'detail-print-format': { script: ['appraisal-detail-print-format', 'scripts', 'adjust_appraisal_detail_print.py'], suffix: '-打印版', accept: ['.xlsx', '.xlsm'] },
@@ -564,12 +668,16 @@ function batchRun(toolId, body) {
   if (running && running.status === 'running') return { ok: false, error: '该工具已有任务在运行' };
 
   const root = toolboxRoot();
-  if (!root) return { ok: false, error: '未找到评估工具箱安装目录，批量工具不可用' };
-  const script = join(root, 'skills', ...spec.script);
-  if (!existsSync(script)) return { ok: false, error: '缺少脚本：' + script };
+  const bundled = join(dirname(fileURLToPath(import.meta.url)), 'resources', 'print-format-skills');
+  const trees = [root && join(root, 'skills'), bundled].filter(Boolean);
+  const usable = trees.find(tree => existsSync(join(tree, ...spec.script)) &&
+    (toolId !== 'declaration-print-format' || existsSync(join(tree, ...BATCH_TOOLS['detail-print-format'].script))));
+  if (!usable) return { ok: false, error: '缺少该批量工具及其依赖脚本：' + spec.script.join('/') };
+  const script = join(usable, ...spec.script);
 
   const b = body && typeof body === 'object' ? body : {};
   const outputMode = ['overwrite', 'copy_in_source', 'new_directory'].includes(b.outputMode) ? b.outputMode : 'copy_in_source';
+  if (toolId === 'link-restore' && outputMode === 'overwrite') return { ok: false, error: '链接恢复不支持覆盖源文件，请选择副本或指定目录' };
   const files = collectFiles(Array.isArray(b.inputPaths) ? b.inputPaths : [], spec.accept);
   if (!files.length) return { ok: false, error: '没有找到可处理的文件（请填写 .' + spec.accept.join('/.') + ' 路径）' };
   let outputDir = '';
@@ -585,6 +693,24 @@ function batchRun(toolId, body) {
 
   (async () => {
     const results = [];
+    let python = pythonBin();
+    if (toolId !== 'table-format') {
+      const controller = new AbortController();
+      const timer = setInterval(() => { if (task.stopRequested) controller.abort(); }, 100);
+      let diagnostic;
+      try {
+        const env = { ...process.env };
+        if (env.DSH_DT_PYTHON) env.DSH_WORKBENCH_PYTHON = env.DSH_DT_PYTHON;
+        else if (!env.DSH_WORKBENCH_PYTHON && !env.WORKBENCH_PYTHON && isAbsolute(python)) env.WORKBENCH_PYTHON = python;
+        diagnostic = await diagnosePythonEnvironmentAsync({ env, signal: controller.signal });
+      } finally { clearInterval(timer); }
+      if (!diagnostic.ok || task.stopRequested) {
+        const reason = task.stopRequested ? '任务已取消' : '未找到可用的 Python 3.10+ 与 openpyxl（' + diagnostic.reason + '）';
+        finishTask(task, 'failed', { message: reason, reason, result: { results, total: 0, failed: 0 } });
+        return;
+      }
+      python = diagnostic.executable;
+    }
     for (let i = 0; i < files.length; i += 1) {
       const source = files[i];
       if (task.stopRequested) break;
@@ -594,16 +720,21 @@ function batchRun(toolId, body) {
       const target = outputMode === 'overwrite'
         ? source
         : join(destDir, stem + spec.suffix + ext);
-      const staging = join(destDir, '.' + stem + '.dt-' + process.pid + '-' + i + ext);
+      let stagingDir = '';
+      let staging = join(destDir, '.' + stem + '.dt-' + process.pid + '-' + i + ext);
       task.percent = Math.round((i / files.length) * 100);
       task.message = '正在处理 ' + basename(source);
       pushProgress(task, { kind: 'progress', message: '正在处理 ' + basename(source) });
       try {
+        if (toolId === 'link-restore') {
+          stagingDir = mkdtempSync(join(destDir, '.dt-link-'));
+          staging = join(stagingDir, basename(source));
+        }
         copyFileSync(source, staging);
         const args = toolId === 'link-restore'
           ? ['-X', 'utf8', '-u', script, staging]
           : ['-X', 'utf8', '-u', script, staging, '--no-backup'];
-        const started = spawnLines(pythonBin(), args, {
+        const started = spawnLines(python, args, {
           cwd: dirname(script),
           env: { ...process.env, PYTHONIOENCODING: 'utf-8', PYTHONUNBUFFERED: '1', ...mapConfigEnv() },
           stdio: ['ignore', 'pipe', 'pipe'],
@@ -622,16 +753,25 @@ function batchRun(toolId, body) {
         });
         if (!exit.ok) throw new Error(exit.error);
         if (exit.code !== 0) throw new Error('脚本退出码 ' + exit.code);
-        if (outputMode === 'overwrite') {
-          rmSync(source, { force: true });
+        if (toolId === 'link-restore') {
+          const generated = join(stagingDir, stem + '_链接恢复.xlsx');
+          if (!existsSync(generated) || !statSync(generated).isFile() || statSync(generated).size === 0) {
+            throw new Error('脚本未生成有效的链接恢复工作簿：' + basename(generated));
+          }
+          // 独占创建防止覆盖源文件、其他输入文件或已有成果（包含符号链接）。
+          copyFileSync(generated, target, constants.COPYFILE_EXCL);
+        } else {
+          if (outputMode === 'overwrite') rmSync(source, { force: true });
+          renameSync(staging, target);
         }
-        renameSync(staging, target);
         results.push({ ok: true, sourcePath: source, outputPath: target, outputMode });
         pushProgress(task, { kind: 'progress', message: '完成 ' + basename(target) });
       } catch (e) {
-        try { rmSync(staging, { force: true }); } catch (_) { /* 已清理 */ }
+        if (toolId !== 'link-restore') try { rmSync(staging, { force: true }); } catch (_) { /* 已清理 */ }
         results.push({ ok: false, sourcePath: source, error: String((e && e.message) || e) });
         pushProgress(task, { kind: 'progress', message: '失败 ' + basename(source) + '：' + String((e && e.message) || e) });
+      } finally {
+        if (stagingDir) try { rmSync(stagingDir, { recursive: true, force: true }); } catch (_) { /* 已清理 */ }
       }
     }
     task.percent = 100;
@@ -717,7 +857,7 @@ function browserDependencyError(mod) {
   return {
     ok: false,
     code: 'DT_BROWSER_DRIVER_MISSING',
-    error: spec.name + ' 需要 ' + spec.need + '，本机尚未安装，该数据源暂时不可用。'
+    error: spec.name + '：当前插件尚未实现该数据源，暂时不可用。'
       + '浙江土地市场网、运行历史、表格与底稿工具、折旧摊销预测不受影响。',
   };
 }
@@ -733,6 +873,7 @@ const OPEN_URL_HOSTS = new Set([
   'www.zjzrzyjy.com', 'zjzrzyjy.com',
   'sf.taobao.com', 'zc-paimai.taobao.com', 'zc-item.taobao.com', 'www.taobao.com', 'paimai.taobao.com',
   'www.anjuke.com', 'anjuke.com', 'sh.anjuke.com', 'hz.anjuke.com',
+  'm.58.com', '58.com', 'www.58.com', 'mfang.58.com',
 ]);
 
 function openExternal(url) {
@@ -771,6 +912,13 @@ function sourceUrlFor(mod, request) {
     if (r.city) q.push('city=' + enc(r.city));
     if (r.keyword) q.push('q=' + enc(r.keyword));
     return { ok: true, url: 'https://zc-paimai.taobao.com/list/?' + q.join('&') };
+  }
+  if (mod === 'wb58') {
+    // 区县直接当子域名；新房只有城市级入口（mfang.58.com），列表页按 ?page= 翻页
+    const cat = r.category || 'changfang';
+    if (cat === 'xinfang') return { ok: true, url: 'https://mfang.58.com/' + enc(r.city || 'hz') + '/loupan/' };
+    const path = { changfang: 'changfang/b1', changfang_zhuanrang: 'changfang/b3', changfang_sale: 'changfang/b5', tudi: 'tudi/b1', tudigengdi: 'tudi/b1' }[cat] || cat;
+    return { ok: true, url: 'https://m.58.com/' + enc(r.city || '') + '/' + path + '/' };
   }
   if (mod === 'land') return { ok: true, url: 'https://www.zjzrzyjy.com/landView/land-bidding' };
   return { ok: false, error: '不支持的来源模块：' + mod };
@@ -825,6 +973,32 @@ export function dataToolsRoutes(PREFIX) {
         const ok = stopTask(tasks.get(LAND_KEY));
         return json({ ok: true, stopped: ok });
       },
+    },
+    {
+      // 58同城：与土地同款任务表 + 1.5s 轮询 status
+      path: base + '/wb58/run', methods: ['POST'], fetch: async (req) => {
+        try {
+          const r = wb58Run(await readJson(req));
+          return json(r, r.ok ? 200 : 400);
+        } catch (e) { return fail(e); }
+      },
+    },
+    {
+      path: base + '/wb58/status', methods: ['GET', 'HEAD'], fetch: async () => json({ ok: true, task: taskView(tasks.get(WB58_KEY) || null) }),
+    },
+    {
+      path: base + '/wb58/stop', methods: ['POST'], fetch: async () => {
+        const ok = stopTask(tasks.get(WB58_KEY));
+        return json({ ok: true, stopped: ok });
+      },
+    },
+    {
+      path: base + '/wb58/catalog', methods: ['GET', 'HEAD'], fetch: async () => json({
+        ok: true,
+        categories: Object.entries(WB58_CATEGORIES).map(([k, v]) => ({ value: k, label: v })),
+        cities: Object.entries(WB58_CITIES).map(([k, v]) => ({ value: k, label: v })),
+        districts: Object.entries(WB58_DISTRICTS).map(([k, v]) => ({ value: k, label: v })),
+      }),
     },
     {
       // runner 是单次同步请求，没有暂停点；不要假装暂停，直接说清楚
@@ -1069,7 +1243,7 @@ export function dataToolsRoutes(PREFIX) {
         path: base + '/' + mod + '/run', methods: ['POST'], fetch: async () => json(browserDependencyError(mod), 503),
       },
       {
-        path: base + '/' + mod + '/status', methods: ['GET', 'HEAD'], fetch: async () => json({ ok: true, task: null, note: '该数据源依赖未安装，未启动任务' }),
+        path: base + '/' + mod + '/status', methods: ['GET', 'HEAD'], fetch: async () => json({ ok: true, task: null, note: '当前插件尚未实现该数据源，未启动任务' }),
       },
       {
         path: base + '/' + mod + '/stop', methods: ['POST'], fetch: async () => json({ ok: true, stopped: false }),
@@ -1085,7 +1259,7 @@ export function dataToolsRoutes(PREFIX) {
         path: base + '/' + mod + '/export-excel', methods: ['POST'], fetch: async () => json({
           ok: false,
           code: 'DT_NO_RESULT_TO_EXPORT',
-          error: '当前没有可导出的抓取结果。' + (BROWSER_DEPS[mod] ? BROWSER_DEPS[mod].name + '需要 ' + BROWSER_DEPS[mod].need + '，本机尚未安装。' : ''),
+          error: '当前没有可导出的抓取结果。' + (BROWSER_DEPS[mod] ? BROWSER_DEPS[mod].name + '在当前插件中尚未实现。' : ''),
         }, 400),
       },
     ])),

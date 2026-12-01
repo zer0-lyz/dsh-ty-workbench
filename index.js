@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { readFile, mkdir, mkdtemp, writeFile, rm, readdir, copyFile, rename, realpath, stat, lstat, link } from 'node:fs/promises';
+import { readFile, mkdir, mkdtemp, writeFile, rm, readdir, copyFile, rename, realpath, stat, lstat, link, open } from 'node:fs/promises';
 import { writeFileSync, existsSync, statSync, readFileSync, realpathSync, readdirSync } from 'node:fs';
 import { join, sep, dirname, relative, isAbsolute, basename, resolve, parse } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -18,8 +18,12 @@ import * as tySession from './tianyuan-session.js';
 // ego 独立窗口引擎（原 report-ego.js）已于 2026-11-23 完整移除。
 import * as rb from './report-browser.js';
 import { uploadCerts as uploadVehicleCerts, readCerts as readVehicleCerts } from './vehicle-upload.js';
-import { createCliAuth } from './cli-auth.js';
+import { createCliAuth, findTycpv, assertSafeTycpv } from './cli-auth.js';
 import { runManualWorkflow } from './export-workflow.js';
+import { resolvePrintScripts } from './print-scripts.js';
+import { diagnosePythonEnvironmentAsync } from './python-environment.js';
+import { diagnoseEnvironment } from './environment-diagnostics.js';
+import { runEnvironmentFix } from './fix-environment.js';
 const cliAuth = createCliAuth();
 import * as lib from './library.js';
 import * as kbqa from './kbqa.js';
@@ -147,6 +151,32 @@ function safeFileSegment(s) {
   // Windows 上文件名末尾的点和空格会被吞掉，保存前先去掉
   const n = cleanSegment(s, 160).replace(/[.\s]+$/, '');
   return (n && n !== '.' && n !== '..') ? n : '';
+}
+
+// MCP 返回的文件名是不可信数据；独占临时文件并以硬链接原子发布，
+// 避免跟随 .part 符号链接以及检查后 rename 覆盖同名文件。
+export async function publishMcpReport(outDir, fileName, buf) {
+  if (typeof fileName !== 'string' || !fileName || /[\\/:*?"<>|\x00-\x1f\x7f]/.test(fileName) ||
+      /[.\s]$/.test(fileName) || !/\.docx$/i.test(fileName) ||
+      /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(fileName) ||
+      fileName === '.' || fileName === '..') {
+    throw new Error('报告文件名不合法');
+  }
+  const tmpPath = join(outDir, '.report-' + randomUUID() + '.part');
+  let created = false;
+  try {
+    const handle = await open(tmpPath, 'wx', 0o600);
+    created = true;
+    try { await handle.writeFile(buf); } finally { await handle.close(); }
+    for (let seq = 1; seq <= 10000; seq++) {
+      const candidate = join(outDir, seq === 1 ? fileName : fileName.replace(/\.docx$/i, '-' + seq + '.docx'));
+      try { await link(tmpPath, candidate); return candidate; }
+      catch (e) { if (e.code !== 'EEXIST') throw e; }
+    }
+    throw new Error('报告同名文件过多');
+  } finally {
+    if (created) await rm(tmpPath, { force: true });
+  }
 }
 
 // ---------- 企业信息补全（企查查·企业工商 MCP） ----------
@@ -398,7 +428,7 @@ async function qccLookupCompany(ctx, name) {
 // ---------- 合同扫描件 / Word 解析（MinerU + 本地 python 取文） ----------
 // 取文顺序：本地 python（pdf/docx/txt，快且不出本机）→ 文本太少或取不到就交给 MinerU CLI（扫描件/图片）。
 // macOS 移植：原表只有 python / 写死的 Anaconda 路径，macOS 上通常只有 python3。
-// 优先使用工作台专用 venv（见 python/requirements.txt 的依赖清单）。
+// 优先使用工作台专用 venv；不同处理脚本的依赖不同，不能以 Python 存在推断各库已安装。
 const WORKBENCH_VENV_PY = join(homedir(), '.dsh', 'workbench-venv',
   ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python3']));
 // macOS 上 PATH 里的 python3 往往是 Homebrew 那个（只有 openpyxl、没有 xlrd），
@@ -415,9 +445,13 @@ const MAC_PYTHON_PATHS = process.platform === 'darwin'
       '/Library/Frameworks/Python.framework/Versions/3.12/bin/python3',
     ]
   : [];
+const DSH_RUNTIME_PYTHON = join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python',
+  ...(process.platform === 'win32' ? ['python.exe'] : ['bin', 'python3']));
 const PYTHON_CANDIDATES = [
   process.env.DSH_WORKBENCH_PYTHON,
+  process.env.WORKBENCH_PYTHON,
   WORKBENCH_VENV_PY,
+  DSH_RUNTIME_PYTHON,
   'python3',
   'python',
   ...MAC_PYTHON_PATHS,
@@ -588,6 +622,69 @@ function toolboxRulesFromReportFormat(cfg) {
   const side = b.left || b.right;
   if (side && String(side.style || '').toLowerCase() === 'nil') out.leftRightBorder = 'none';
   return out;
+}
+
+// ---------- MCP 直连通道（report-browser.js 之外的独立出口） ----------
+// 用户明确要求「原通道先不动，增加新通道作为用户选项」：浏览器通道的
+// companies/probe/export 三兄弟一行不改，这里另起 /ty/mcp/* 一套，
+// 数据源换成 MCP（get_project_companies / get_report_generation_list /
+// export_report_word），完全不碰 opencli / Chrome。refresh（生成新版本）
+// 在 MCP 侧没有对应入口，故本通道只支持 current 模式。
+
+/** MCP：列出项目下公司 + 各家可导出的文档类型（与 rb.listCompanies 同构，仅数据源不同）。 */
+async function mcpListCompanies(projectId) {
+  const res = await ty.callTool('get_project_companies', { projectId: Number(projectId) });
+  if (res && res.isError) throw new Error('读取公司列表失败：' + hostToolText(res).slice(0, 200));
+  const arr = res && res.data;
+  if (!Array.isArray(arr)) throw new Error('读取公司列表失败：返回格式异常');
+  return arr
+    .map(c => ({
+      id: String(c.id),
+      name: c.name || c.shortName || '',
+      types: [...new Set((c.reportConfigList || []).map(t => Number(t.reportType)).filter(t => [1, 2, 3].includes(t)))].sort(),
+    }))
+    .filter(c => c.types.length > 0);
+}
+
+/** MCP：列出项目下已生成报告（与 rb.listReports 同构，仅数据源不同）。 */
+async function mcpListReports(projectId) {
+  const res = await ty.callTool('get_report_generation_list', { projectId: Number(projectId), pageNum: 1, pageSize: 200, includeHistory: false });
+  if (res && res.isError) throw new Error('读取报告列表失败：' + hostToolText(res).slice(0, 200));
+  const d = res && res.data;
+  const rows = (d && Array.isArray(d.reports)) ? d.reports : [];
+  return rows.map(x => ({
+    companyId: String(x.companyId),
+    companyName: x.companyName || '',
+    type: Number(x.reportType),
+    version: Number(x.version) || 0,
+    jobState: Number(x.jobState),
+    attachId: x.attachId ? String(x.attachId) : null,
+  }));
+}
+
+/** MCP：从 export_report_word 的结果里取出 blob（docx base64）。 */
+function mcpBlobFromResult(res) {
+  const rc = (res && Array.isArray(res.content) ? res.content : [])
+    .find(c => c && c.type === 'resource' && c.resource && c.resource.blob);
+  if (!rc) return null;
+  const base64 = String(rc.resource.blob || '');
+  return { buf: Buffer.from(base64, 'base64'), base64, mimeType: String(rc.resource.mimeType || '') };
+}
+
+/** MCP：导出单份文档的当前版本，返回 { data, buf }。refresh 模式无 MCP 入口，在此直接拒绝。 */
+async function mcpExportOne(projectId, it) {
+  if (it.mode !== 'current') throw new Error('MCP 直连通道只支持「导出当前版本」；生成新版本请切回浏览器通道');
+  const args = { projectId: Number(projectId), companyId: Number(it.companyId), reportType: Number(it.type) };
+  const res = await ty.callTool('export_report_word', args);
+  if (res && res.isError) throw new Error('导出失败：' + hostToolText(res).slice(0, 200));
+  const data = res && res.data;
+  if (!data || typeof data !== 'object' || data.success === false) {
+    throw new Error('导出失败：' + ((data && (data.message || data.error)) || '无返回内容'));
+  }
+  const blob = mcpBlobFromResult(res);
+  if (!blob || !blob.buf.length) throw new Error('导出失败：MCP 未返回文件内容');
+  const fallbackName = String(it.companyName || it.companyId).replace(/[\\/:*?"<>|]/g, '_') + '-' + ({ 1: '评估报告', 2: '评估说明', 3: '长投说明' }[it.type] || ('类型' + it.type)) + '-V' + (data.version ?? '') + '.docx';
+  return { data, buf: blob.buf, fileName: (data.fileName && /\.docx$/i.test(data.fileName)) ? data.fileName : fallbackName };
 }
 
 /**
@@ -1665,13 +1762,6 @@ async function writeFooterStore(next) {
 const FOOTER_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'footer_workbook.py');
 const FILL_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'fill_print_height.py');
 const SAFE_FILL_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'safe_fill_rows.py');
-function tyExportSkillsDir() {
-  return [
-    process.env.TIANYUAN_PRINT_SKILLS_DIR,
-    join(homedir(), '.tianyuan-workbench', 'dependencies', '天源评估系统', 'print-format-skills'),
-    join(homedir(), 'Projects', 'tianyuan-workbench-release-20261001', 'skills'),
-  ].filter(Boolean).find(c => existsSync(join(c, 'asset-link-restore', 'scripts', 'restore_links.py')));
-}
 async function walkXlsxFiles(dir, out) {
   let entries = [];
   try { entries = await readdir(dir, { withFileTypes: true }); } catch (e) { return; }
@@ -1683,7 +1773,6 @@ async function walkXlsxFiles(dir, out) {
 }
 async function runTyExport(b) {
   const KINDS = TY_EXPORT_KINDS;
-  const skillsDir = tyExportSkillsDir();
   const walkXlsx = walkXlsxFiles;   // 局部别名，下方沿用了原路由里的变量名
   let outDir = null;
   let tyCancelEntry = null;   // 提升到 try 外：finally 里注销 exportCancel
@@ -1715,13 +1804,24 @@ async function runTyExport(b) {
     const restoreFormulas = b.kind === 'detail' && b.restoreFormulas !== false;
     const applyFormat = b.applyFormat !== false;
     if (!restoreFormulas && !applyFormat) return { status: 400, body: { ok: false, error: '恢复公式与设置格式至少启用一项' } };
-    if (!skillsDir) return { status: 500, body: { ok: false, error: '未找到整理脚本目录（asset-link-restore/restore_links.py）；可设 TIANYUAN_PRINT_SKILLS_DIR 指向 print-format-skills' } };
-    const linkScript = join(skillsDir, 'asset-link-restore', 'scripts', 'restore_links.py');
-    const fmtScript = join(skillsDir, cfg.fmt);
-    if (applyFormat && !existsSync(fmtScript)) return { status: 500, body: { ok: false, error: '未找到格式脚本：' + fmtScript } };
+    let scripts;
+    try { scripts = await resolvePrintScripts({ kind: b.kind, restore: restoreFormulas, format: applyFormat }); }
+    catch (error) { return { status: 500, body: { ok: false, error: String(error.message || error) } }; }
+    const linkScript = scripts.restoreScript;
+    const fmtScript = scripts.formatScript;
 
-    const tycpv = [process.env.TYCPV_BIN, '/usr/local/bin/tycpv', '/opt/homebrew/bin/tycpv'].find(x => x && existsSync(x)) || 'tycpv';
-    const pyBin = existsSync(WORKBENCH_VENV_PY) ? WORKBENCH_VENV_PY : 'python3';
+    const tycpv = findTycpv();
+    if (!tycpv) return { status: 500, body: { ok: false, error: '未找到 tycpv CLI' } };
+    try { assertSafeTycpv(tycpv); }
+    catch (error) { return { status: 500, body: { ok: false, error: error.message } }; }
+    const pythonAbort = new AbortController();
+    const pythonCancelTimer = setInterval(() => { if (cancelled()) pythonAbort.abort(); }, 100);
+    let python;
+    try { python = await diagnosePythonEnvironmentAsync({ signal: pythonAbort.signal }); }
+    finally { clearInterval(pythonCancelTimer); }
+    if (cancelled()) return cancelledReturn();
+    if (!python.ok) return { status: 503, body: { ok: false, error: '未找到可用的 Python 3.10+ 和 openpyxl，请安装后重试（' + python.reason + '）' } };
+    const pyBin = python.executable;
     const verifyZip = (p) => runCli(pyBin, ['-c', 'import sys,zipfile; sys.exit(0 if zipfile.ZipFile(sys.argv[1]).testzip() is None else 2)', p], 120000, undefined, onSpawn);
     const tail = (s, n) => String(s || '').trim().split(/\r?\n/).filter(Boolean).slice(-n).join(' ｜ ');
 
@@ -2926,6 +3026,49 @@ export function apply(ctx) {
     {
       path: PREFIX + '/ping', methods: ['GET', 'HEAD'], fetch: () => json({ ok: true, name: 'dsh-workbench', at: new Date().toISOString() }),
     },
+    {
+      // 集中式环境自检：把"缺依赖就报错"收敛成一次可操作的引导。只探测、不安装、不读凭据。
+      path: PREFIX + '/env/diagnostics', methods: ['GET', 'HEAD'], fetch: async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 30000);
+        try { return json(await diagnoseEnvironment({ signal: controller.signal })); }
+        catch (e) { return json({ ok: false, error: String(e.message || e) }, 500); }
+        finally { clearTimeout(timer); }
+      },
+    },
+    {
+      // 一键修复：只自动补「运行环境」这一层（隔离 venv 装后处理依赖 + 全局装 OpenCLI）。
+      // 不碰 tycpv 安装/登录、浏览器登录、验证码、地图凭据——那些是用户自己的授权。
+      // 见 fix-environment.js 的边界说明。
+      path: PREFIX + '/env/fix', methods: ['POST'], fetch: async (req) => {
+        let targets = ['python', 'opencli'];
+        try {
+          const raw = await req.text();
+          if (raw) {
+            const body = JSON.parse(raw);
+            if (Array.isArray(body.targets) && body.targets.length) {
+              const allowed = ['python', 'opencli'];
+              const want = body.targets.filter((t) => allowed.includes(t));
+              if (want.length !== body.targets.length) return json({ ok: false, error: '仅支持修复目标：python / opencli' }, 400);
+              targets = want;
+            }
+          }
+        } catch (e) {
+          return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
+        }
+        const controller = new AbortController();
+        // pip 装 4 个包 + 全局 npm 安装可能较慢，上限 15 分钟。
+        const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
+        try {
+          const result = await runEnvironmentFix({ targets, signal: controller.signal });
+          return json(result);
+        } catch (e) {
+          return json({ ok: false, error: String(e.message || e) }, 500);
+        } finally {
+          clearTimeout(timer);
+        }
+      },
+    },
 
     // ───────────── 收益法底稿写入（面板 UI 后端） ─────────────
     // 所有命令都转发到 income-browser.js：在用户已登录的天源收益法页面里同源 fetch。
@@ -3195,14 +3338,7 @@ export function apply(ctx) {
                     // 损坏 ZIP / 缺 document.xml / 非 OOXML 在这里拦截，不落盘。
                     const chk = await tySession.validateDocx(buf);
                     if (!chk.ok) { errors.push((f.fileName || '未知文件') + '：下载内容校验失败——' + chk.reason); continue; }
-                    const p = join(outDir, f.fileName || ('report-' + Date.now() + '.docx'));
-                    // 不覆盖发布：同名已存在时落成 -2/-3 序号
-                    let finalPath = p;
-                    let seq = 2;
-                    while (existsSync(finalPath)) { finalPath = p.replace(/\.docx$/i, '-' + seq + '.docx'); seq++; }
-                    const tmpPath = finalPath + '.part';
-                    await writeFile(tmpPath, buf);
-                    await rename(tmpPath, finalPath);
+                    const finalPath = await publishMcpReport(outDir, f.fileName || ('report-' + Date.now() + '.docx'), buf);
                     const rec = { file: finalPath, company: f.companyName, companyId: f.companyId, type: f.type, version: f.version, bytes: buf.length, formatted: false };
                     // 先归正文字体（只动正文段落），再处理表格（只动表格），两步互不影响。
                     try {
@@ -3304,6 +3440,155 @@ export function apply(ctx) {
                 });
               } catch (e) {
                 setProg({ status: 'failed', stage: 'failed', total: items.length, done: 0, files: [], errors: [String(e.message || e)], outDir, message: '作业异常' });
+              }
+            })();
+            return json({ ok: true, jobId, outDir });
+          } catch (e) { return json({ ok: false, error: String(e.message || e) }, 500); }
+        },
+      },
+
+      {
+        // MCP 直连通道：列出公司 + 文档类型（不依赖浏览器/opencli，数据源=天源 MCP）
+        path: PREFIX + '/ty/mcp/companies', methods: ['GET', 'HEAD'], fetch: async (req) => {
+          try {
+            const u = new URL(req.url, 'http://127.0.0.1');
+            const projectId = u.searchParams.get('projectId');
+            if (!/^\d+$/.test(String(projectId || ''))) return json({ ok: false, error: 'projectId 必须为数字' }, 400);
+            const companies = await mcpListCompanies(projectId);
+            return json({ ok: true, companies, engine: 'mcp' });
+          } catch (e) {
+            const msg = String(e.message || e);
+            return json({ ok: false, engine: 'mcp', error: msg, code: /授权|token|连接|尚未/i.test(msg) ? 'NOT_CONNECTED' : 'MCP_FAILED' }, 500);
+          }
+        },
+      },
+      {
+        // MCP 直连通道自检：登录态 + 现有报告列表（只读，不写文件）
+        path: PREFIX + '/ty/mcp/probe', methods: ['GET', 'HEAD'], fetch: async (req) => {
+          try {
+            const u = new URL(req.url, 'http://127.0.0.1');
+            const projectId = u.searchParams.get('projectId');
+            if (!/^\d+$/.test(String(projectId || ''))) return json({ ok: false, error: 'projectId 必须为数字' }, 400);
+            try {
+              const reports = await mcpListReports(projectId);
+              return json({ ok: true, logged: true, reports, engine: 'mcp' });
+            } catch (e) {
+              const msg = String(e.message || e);
+              return json({ ok: true, logged: false, code: /授权|token|连接|尚未/i.test(msg) ? 'NOT_CONNECTED' : 'MCP_FAILED', error: msg, engine: 'mcp' });
+            }
+          } catch (e) { return json({ ok: false, error: String(e.message || e) }, 500); }
+        },
+      },
+      {
+        // MCP 直连通道：报告/说明导出（current 模式）。不驱动浏览器、不碰 opencli；
+        // refresh（生成新版本）在 MCP 无入口，在此直接失败并提示切回浏览器通道。
+        path: PREFIX + '/ty/mcp/export', methods: ['POST'], fetch: async (req) => {
+          try {
+            const b = await req.json().catch(() => ({}));
+            const jobId = /^[A-Za-z0-9_-]{6,64}$/.test(String(b.jobId || '')) ? String(b.jobId) : '';
+            if (!jobId) return json({ ok: false, error: 'jobId 无效' }, 400);
+            const projectId = String(b.projectId || '');
+            if (!/^\d+$/.test(projectId)) return json({ ok: false, error: 'projectId 必须为数字' }, 400);
+            const items = Array.isArray(b.items) ? b.items : [];
+            if (!items.length) return json({ ok: false, error: '请至少选择一份文档' }, 400);
+            const applyFormat = b.applyFormat !== false;
+            for (const it of items) {
+              if (!it || !/^\d+$/.test(String(it.companyId || '')) || ![1, 2, 3].includes(Number(it.type))) return json({ ok: false, error: 'items 每项需数字 companyId 与 type(1/2/3)' }, 400);
+              if (it.mode !== 'current') return json({ ok: false, error: 'MCP 直连通道只支持「导出当前版本」；生成新版本请切回浏览器通道' }, 400);
+            }
+
+            let outDir = '';
+            if (b.outputDir) {
+              if (typeof b.outputDir !== 'string' || !isAbsolute(b.outputDir)) return json({ ok: false, error: '输出目录必须是绝对路径' }, 400);
+              try { outDir = await realpath(b.outputDir); if (!(await stat(outDir)).isDirectory()) throw new Error(); }
+              catch (_) { return json({ ok: false, error: '输出目录不存在或不是文件夹' }, 400); }
+            }
+            if (!outDir) {
+              const st = await store.config();
+              const folder = safeFolderName((String(b.projectCode || '') + ' ' + String(b.projectName || '')).trim()) || projectId;
+              outDir = join(st.dir, '导出', folder, '原生');
+              await mkdir(outDir, { recursive: true });
+            }
+            const setProg = patch => { if (exportProgress.size > 50) { let oldest = null; for (const [k, v] of exportProgress) if (!oldest || v.at < oldest.at) oldest = { k, at: v.at }; if (oldest) exportProgress.delete(oldest.k); } exportProgress.set(jobId, { at: Date.now(), ...patch }); };
+            setProg({ status: 'running', stage: 'running', total: items.length, done: 0, files: [], errors: [], outDir, engine: 'mcp', message: '连接天源 MCP…' });
+
+            (async () => {
+              try {
+                const files = []; const errors = []; const fmtErrors = [];
+                for (let i = 0; i < items.length; i++) {
+                  const it = items[i];
+                  const label = ({ 1: '评估报告', 2: '评估说明', 3: '长投说明' })[Number(it.type)] || ('类型' + it.type);
+                  const tag = '[' + (i + 1) + '/' + items.length + '] ' + (it.companyName || it.companyId) + ' · ' + label;
+                  setProg({ status: 'running', stage: 'running', total: items.length, done: i, files, errors, outDir, engine: 'mcp', message: '正在取回 ' + tag });
+                  try {
+                    const one = await mcpExportOne(projectId, { companyId: String(it.companyId), companyName: it.companyName || '', type: Number(it.type), mode: 'current' });
+                    const buf = one.buf;
+                    const chk = await tySession.validateDocx(buf);
+                    if (!chk.ok) { errors.push((one.fileName || '未知文件') + '：下载内容校验失败——' + chk.reason); continue; }
+                    const finalPath = await publishMcpReport(outDir, one.fileName || ('report-' + Date.now() + '.docx'), buf);
+                    const rec = { file: finalPath, company: it.companyName, companyId: String(it.companyId), type: Number(it.type), version: one.data && one.data.version, bytes: buf.length, formatted: false, engine: 'mcp' };
+                    try {
+                      const bf = await applyBodyFontNormalize(finalPath);
+                      rec.bodyNormalized = true; rec.bodyRuns = bf.runs; rec.bodyFont = bf.asciiFont;
+                    } catch (e) { fmtErrors.push((one.fileName || '未知文件') + '：正文字体未处理（' + String(e.message || e) + '）'); }
+                    if (applyFormat) {
+                      try {
+                        const fm = await applyDocxTableFormat(finalPath);
+                        rec.formatted = true; rec.tables = fm.tables; rec.cells = fm.cells; rec.formatMode = fm.mode || 'toolbox';
+                        rec.skippedAttachment = fm.skippedAttachment || 0; rec.skippedFormatted = fm.skippedFormatted || 0;
+                        rec.reflowedUniform = fm.reflowedUniformGrids || 0; rec.repairedHeaderRows = fm.repairedHeaderRows || 0;
+                      } catch (e) { fmtErrors.push((one.fileName || '未知文件') + '：表格格式未处理（' + String(e.message || e) + '）'); }
+                    }
+                    try {
+                      const cfg = await store.config();
+                      let online = null, onlineError = '';
+                      try { online = await captureOnlineNodes({ projectId, companyId: String(it.companyId), reportType: Number(it.type) }); } catch (e) { onlineError = String(e.message || e); }
+                      let onlineFull = null, onlineFullError = '';
+                      try { onlineFull = online ? await captureOnlineFullNodes({ projectId, companyId: String(it.companyId), reportType: Number(it.type), document: online.document }) : null; if (!online) onlineFullError = '没有线上节点树，完整版快照未抓取'; } catch (e) { onlineFullError = String(e.message || e); }
+                      const saved = await archiveReportBaseline({ rootDir: cfg.dir, sourcePath: finalPath, metadata: {
+                        projectId, projectName: String(b.projectName || ''), companyId: String(it.companyId || ''),
+                        companyName: String(it.companyName || ''), reportType: String(it.type || ''), version: String((one.data && one.data.version) || ''),
+                      }, online: online || undefined, onlineFull: onlineFull || undefined });
+                      rec.baselineId = basename(dirname(saved.archiveDir));
+                      rec.baselineSnapshot = saved.snapshotStatus;
+                      rec.baselineFull = saved.fullStatus;
+                      if (onlineError) rec.baselineOnlineError = onlineError;
+                      if (onlineFullError) rec.baselineFullError = onlineFullError;
+                    } catch (e) { rec.baselineError = String(e.message || e); fmtErrors.push((one.fileName || '未知文件') + '：导出成功，但比对基线保存失败（' + rec.baselineError + '）'); }
+                    files.push(rec);
+                  } catch (e) { errors.push(tag + '：' + String((e && e.message) || e)); }
+                  setProg({ status: 'running', stage: 'running', total: items.length, done: i + 1, files, errors, outDir, engine: 'mcp', message: '已取回 ' + (i + 1) + ' / ' + items.length + ' 项' });
+                }
+                if (fmtErrors.length) errors.push(...fmtErrors);
+                const okAll = errors.length === 0 && files.length > 0;
+                const fmtOk = files.filter(f => f.formatted).length;
+                const fmtTables = files.reduce((n, f) => n + (f.tables || 0), 0);
+                const fmtSkipAtt = files.reduce((n, f) => n + (f.skippedAttachment || 0), 0);
+                const fmtSkipDone = files.reduce((n, f) => n + (f.skippedFormatted || 0), 0);
+                const fmtReflow = files.reduce((n, f) => n + (f.reflowedUniform || 0), 0);
+                const fmtRepaired = files.reduce((n, f) => n + (f.repairedHeaderRows || 0), 0);
+                const bodyOk = files.filter(f => f.bodyNormalized).length;
+                const bodyRuns = files.reduce((n, f) => n + (f.bodyRuns || 0), 0);
+                const bodyFont = (files.find(f => f.bodyFont) || {}).bodyFont || '宋体';
+                let suffix = '';
+                if (bodyOk) suffix += bodyRuns ? '，正文数字已统一为「' + bodyFont + '」（' + bodyOk + ' 份、' + bodyRuns + ' 处）' : '，正文西文字体本来就符合设置，未改动';
+                if (applyFormat && fmtOk) {
+                  if (fmtTables) suffix += '，已按「报告格式」页的表格参数处理 ' + fmtOk + ' 份的表格（共 ' + fmtTables + ' 张表）';
+                  else suffix += '，' + fmtOk + ' 份的表格本来就已经符合「报告格式」页的参数，未做改动';
+                  const skips = [];
+                  if (fmtRepaired) skips.push('修回了 ' + fmtRepaired + ' 行被旧版误设成重复表头的数据行');
+                  if (fmtReflow) skips.push(fmtReflow + ' 张原为等宽、已按内容重排列宽');
+                  if (fmtSkipDone) skips.push(fmtSkipDone + ' 张已经排好、原样未动');
+                  if (fmtSkipAtt) skips.push(fmtSkipAtt + ' 张附件里的 Word 表');
+                  if (skips.length) suffix += '；' + skips.join('、');
+                }
+                setProg({
+                  status: okAll ? 'done' : (files.length ? 'partial' : 'failed'), stage: okAll ? 'done' : (files.length ? 'partial' : 'failed'),
+                  total: items.length, done: items.length, files, errors, outDir, applyFormat, engine: 'mcp',
+                  message: okAll ? ('完成：' + files.length + ' 份原生文档（MCP 直连）' + suffix) : (files.length ? ('部分完成：' + files.length + ' 份成功，' + errors.length + ' 项失败') : '导出失败'),
+                });
+              } catch (e) {
+                setProg({ status: 'failed', stage: 'failed', total: items.length, done: 0, files: [], errors: [String(e.message || e)], outDir, engine: 'mcp', message: '作业异常' });
               }
             })();
             return json({ ok: true, jobId, outDir });
@@ -3629,8 +3914,10 @@ export function apply(ctx) {
           const companyIds = String(b.companyIds || '').trim();
           if (companyIds && !/^\d+(,\d+)*$/.test(companyIds)) return json({ ok: false, error: 'companyIds 必须为数字逗号列表' }, 400);
           if (!existsSync(join(homedir(), '.tycpv', 'token.secret.json'))) return json({ ok: false, error: 'tycpv 未登录：请先在工作台「天源对接」完成 CLI 授权' }, 400);
-          const cli = [process.env.TYCPV_BIN, join(homedir(), '.local', 'bin', 'tycpv'), '/usr/local/bin/tycpv'].find(x => x && existsSync(x));
+          const cli = findTycpv();
           if (!cli) return json({ ok: false, error: '未找到 tycpv CLI' }, 500);
+          try { assertSafeTycpv(cli); }
+          catch (error) { return json({ ok: false, error: error.message }, 500); }
           const tail = (s, n) => String(s || '').trim().split(/\r?\n/).filter(Boolean).slice(-n).join(' ｜ ');
 
           const st0 = await store.config();
@@ -5566,6 +5853,39 @@ export function apply(ctx) {
           return out;
         } catch (e) {
           return { ok: false, error: String((e && e.message) || e).slice(0, 300) };
+        }
+      },
+    }));
+
+    // 一键修复运行环境：只自动装 Python 后处理依赖（隔离 venv）与 OpenCLI。
+    // 不碰 tycpv 安装/登录、浏览器登录、验证码、地图凭据——那些需要用户自己的授权。
+    disposers.push(tools.register({
+      name: 'workbench_fix_environment',
+      isConcurrencySafe: () => false,
+      description: '一键修复工作台运行环境：在隔离 venv 里安装 Python 后处理依赖（openpyxl/python-docx/xlrd/PyMuPDF），并全局安装 OpenCLI（浏览器通道）。只自动补运行环境，不处理 tycpv 安装/登录、浏览器登录、验证码或地图凭据。',
+      parameters: {
+        type: 'object',
+        properties: {
+          targets: {
+            type: 'array',
+            items: { type: 'string', enum: ['python', 'opencli'] },
+            description: '要修复的目标，缺省全部（python 与 opencli）。',
+          },
+        },
+        additionalProperties: false,
+      },
+      output: { schema: outSchema, render: (_a, v) => text(v) },
+      async execute(args) {
+        const a = args && typeof args === 'object' ? args : {};
+        const targets = Array.isArray(a.targets) && a.targets.length ? a.targets : ['python', 'opencli'];
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
+        try {
+          return await runEnvironmentFix({ targets, signal: controller.signal });
+        } catch (e) {
+          return { ok: false, error: String((e && e.message) || e) };
+        } finally {
+          clearTimeout(timer);
         }
       },
     }));

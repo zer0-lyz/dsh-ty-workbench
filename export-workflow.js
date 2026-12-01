@@ -2,22 +2,22 @@
 import { constants } from 'node:fs';
 import { access, copyFile, link, lstat, mkdir, mkdtemp, open, readdir, realpath, rm } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
-import { homedir } from 'node:os';
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
+import { resolvePrintScripts } from './print-scripts.js';
+import { diagnosePythonEnvironmentAsync } from './python-environment.js';
 
 const exec = promisify(execFile);
 const formats = {
   detail: 'appraisal-detail-print-format/scripts/adjust_appraisal_detail_print.py',
   declare: 'appraisal-declaration-print-format/scripts/adjust_appraisal_declaration_print.py',
 };
-const restoreScript = 'asset-link-restore/scripts/restore_links.py';
 const inside = (root, p) => { const r = relative(root, p); return r === '' || (!isAbsolute(r) && r !== '..' && !r.startsWith('..' + sep)); };
 const errorText = e => String(e?.stderr || e?.message || e).trim().slice(-3000);
 
 async function run(bin, args, onSpawn, cancel) {
   const child = exec(bin, args, { timeout: 300000, maxBuffer: 4 * 1024 * 1024, windowsHide: true });
-  if (typeof onSpawn === 'function') { try { onSpawn(child); } catch { /* 注册失败不影响运行 */ } }
+  if (typeof onSpawn === 'function') { try { onSpawn(child.child); } catch { /* 注册失败不影响运行 */ } }
   try {
     await child;
   } catch (e) {
@@ -31,15 +31,7 @@ async function run(bin, args, onSpawn, cancel) {
   }
 }
 async function exists(p) { try { await access(p); return true; } catch { return false; } }
-async function scriptsFor(restore, format, kind) {
-  const candidates = [process.env.TIANYUAN_PRINT_SKILLS_DIR,
-    join(homedir(), '.tianyuan-workbench', 'dependencies', '天源评估系统', 'print-format-skills'),
-    join(homedir(), 'Projects', 'tianyuan-workbench-release-20261001', 'skills')].filter(Boolean);
-  for (const dir of candidates) {
-    if ((!restore || await exists(join(dir, restoreScript))) && (!format || await exists(join(dir, formats[kind])))) return dir;
-  }
-  throw new Error('未找到所需处理脚本，请设置 TIANYUAN_PRINT_SKILLS_DIR');
-}
+
 async function collect(root) {
   const found = [];
   async function walk(dir) {
@@ -107,9 +99,27 @@ export async function runManualWorkflow(options) {
   else if (sourceStat.isFile() && /\.(xlsx|xlsm)$/i.test(sourcePath)) files = [srcReal];
   else throw new Error('源必须是目录或 xlsx/xlsm 文件');
   const root = sourceStat.isDirectory() ? srcReal : dirname(srcReal);
-  const skills = await scriptsFor(restore, format, kind);
-  const venvPython = join(homedir(), '.dsh', 'workbench-venv', 'bin', 'python3');
-  const py = process.env.WORKBENCH_PYTHON || (await exists(venvPython) ? venvPython : 'python3');
+  if (options.cancel?.()) throw new Error('导出已取消');
+  const scripts = await resolvePrintScripts({ kind, restore, format });
+  if (options.cancel?.()) throw new Error('导出已取消');
+  const controller = new AbortController();
+  const timer = options.cancel ? setInterval(() => {
+    try { if (options.cancel()) controller.abort(); } catch { controller.abort(); }
+  }, 100) : null;
+  let python;
+  try { python = await diagnosePythonEnvironmentAsync({ signal: controller.signal }); }
+  finally { if (timer) clearInterval(timer); }
+  if (python.reason === 'cancelled' || options.cancel?.()) throw new Error('导出已取消');
+  if (!python.ok) {
+    const reasons = {
+      'python-unavailable': '未找到可用的 Python 3.10+ 解释器',
+      'openpyxl-unavailable': '未找到安装了 openpyxl 的可用 Python 3.10+ 解释器',
+      'unsupported-version': 'Python 版本不受支持，需要 Python 3.10+',
+      'probe-failed': 'Python 环境检测失败，请检查解释器及 openpyxl',
+    };
+    throw new Error(reasons[python.reason] || 'Python 环境检测失败');
+  }
+  const py = python.executable;
   const outDir = await mkdtemp(join(outReal, 'manual-workflow-'));
   const onProgress = typeof options.onProgress === 'function' ? options.onProgress : null;
   const cancel = typeof options.cancel === 'function' ? options.cancel : null;
@@ -130,7 +140,7 @@ export async function runManualWorkflow(options) {
       if (!inside(root, await realpath(src))) throw new Error('源路径已越过选定目录');
       await copySource(src, stage);
       if (restore) {
-        await run(py, [join(skills, restoreScript), stage], onSpawn, cancel);
+        await run(py, [scripts.restoreScript, stage], onSpawn, cancel);
         if (cancel && cancel()) throw new Error('导出已取消');
         const generated = join(temp, stem + '_链接恢复' + ext);
         if (!(await exists(generated))) throw new Error('恢复公式没有产出工作簿');
@@ -140,7 +150,7 @@ export async function runManualWorkflow(options) {
       }
       // 申报脚本跳过自带插删行（--skip-fill），格式动作保留。
       if (format) {
-        const fmtArgs = [join(skills, formats[kind]), stage, '--no-backup'];
+        const fmtArgs = [scripts.formatScript, stage, '--no-backup'];
         if (kind === 'declare') fmtArgs.push('--skip-fill');
         await run(py, fmtArgs, onSpawn, cancel); stages.push('apply_format');
         if (cancel && cancel()) throw new Error('导出已取消');

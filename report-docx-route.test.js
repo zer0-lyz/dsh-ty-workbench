@@ -21,6 +21,7 @@ async function run(mode) {
   const progress = new Map();
   const context = { PREFIX: '/api/workbench', exportProgress: progress, mkdir, mkdtemp, readdir, join, dirname, stat, realpath, isAbsolute,
     existsSync: () => true, homedir: () => root, process: { env: { TYCPV_BIN: 'fake-cli' } },
+    findTycpv: () => 'fake-cli', assertSafeTycpv: () => {},
     safeFolderName: s => s, store: { config: async () => ({ dir: root }) }, rememberExportBatch: () => {},
     json: (body, status = 200) => ({ body, status }),
     spawn: (_bin, args) => {

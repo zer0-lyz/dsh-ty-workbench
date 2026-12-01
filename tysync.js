@@ -24,7 +24,6 @@
 //    处理（离职账号排在前面），否则保存会整单回滚。
 import { spawn } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { existsSync, statSync, readdirSync } from 'node:fs';
 import { globSync } from 'node:fs';
@@ -32,21 +31,8 @@ import { globSync } from 'node:fs';
 const SPACE = 'workbench-sync';
 const SENTINEL = '@@DSH_SYNC@@';
 
-/** opencli 安装根目录候选（npm 全局 / 本地 / homebrew）。 */
-const OPENCLI_ROOTS = [
-  join(homedir(), '.npm-global', 'lib', 'node_modules', '@jackwener', 'opencli'),
-  '/usr/local/lib/node_modules/@jackwener/opencli',
-  '/opt/homebrew/lib/node_modules/@jackwener/opencli',
-];
-
-/** 找 opencli 的 npm 包根目录；找不到返回 null。 */
-export function resolveOpencliRoot() {
-  if (process.env.DSH_OPENCLI_ROOT) return process.env.DSH_OPENCLI_ROOT;
-  for (const p of OPENCLI_ROOTS) {
-    try { if (existsSync(join(p, 'package.json'))) return p; } catch (e) { /* 下一个 */ }
-  }
-  return null;
-}
+export { resolveOpencliRoot } from './opencli-discovery.js';
+import { resolveOpencliRoot } from './opencli-discovery.js';
 
 /**
  * 加载 opencli 的 BrowserBridge（动态 import，避免宿主启动时硬依赖 opencli）。

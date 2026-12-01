@@ -11,6 +11,19 @@ import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:f
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
+const fakeSkillsRoot = mkdtempSync(join(tmpdir(), 'ty-cancel-skills-'));
+const priorSkills = process.env.TIANYUAN_PRINT_SKILLS_DIR;
+for (const file of ['appraisal-detail-print-format/scripts/adjust_appraisal_detail_print.py', 'appraisal-declaration-print-format/scripts/adjust_appraisal_declaration_print.py']) {
+  const path = join(fakeSkillsRoot, file);
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, '# mock\n');
+}
+process.env.TIANYUAN_PRINT_SKILLS_DIR = fakeSkillsRoot;
+after(() => {
+  if (priorSkills === undefined) delete process.env.TIANYUAN_PRINT_SKILLS_DIR; else process.env.TIANYUAN_PRINT_SKILLS_DIR = priorSkills;
+  rmSync(fakeSkillsRoot, { recursive: true, force: true });
+});
+
 const realFetch = globalThis.fetch;
 globalThis.fetch = async () => ({ status: 200, text: async () => '{"code":200,"data":[]}', headers: new Map([['content-type','application/json']]) });
 after(() => { globalThis.fetch = realFetch; });
@@ -75,7 +88,7 @@ test('手动整理路由 + 慢速 python：中途 cancel → 400 已取消、进
   // 慢速 python stub：任何调用睡 30 秒，保证窗口足够点击 cancel。必须带 shebang（execFile 直接执行）。
   const stubDir = mkdtempSync(join(tmpdir(), 'ty-slowpy-'));
   const stubPy = join(stubDir, 'slowpython.py');
-  writeFileSync(stubPy, '#!/usr/bin/env python3\nimport time\ntime.sleep(30)\n');
+  writeFileSync(stubPy, '#!/usr/bin/env python3\nimport sys,time\nif len(sys.argv)>2 and sys.argv[1]=="-c" and "import json,sys" in sys.argv[2]:\n print(\'{"python":"3.11.0","openpyxl":"3.1.0"}\')\nelse:\n time.sleep(30)\n');
   chmodSync(stubPy, 0o755);
   const realPython = process.env.WORKBENCH_PYTHON;
   process.env.WORKBENCH_PYTHON = stubPy;
@@ -94,11 +107,13 @@ test('手动整理路由 + 慢速 python：中途 cancel → 400 已取消、进
     const progBefore = await getProgress(jobId);
     assert.equal(progBefore.stage, 'process', '取消前应处于处理阶段');
 
+    const cancelStarted = Date.now();
     const c = await jsonRes(req(cancelRoute, { jobId }));
     assert.equal(c.status, 200);
     assert.equal(c.body.ok, true);
 
     const done = await pending;   // jsonRes 已在创建 pending 时完成解析
+    assert.ok(Date.now() - cancelStarted < 10000, '取消后应及时结束子进程');
     assert.equal(done.status, 400);
     assert.match(done.body.error, /导出已取消/);
 
@@ -120,7 +135,7 @@ test('正常完成的任务：进度快照被删除', { timeout: 60000 }, async 
   // 即退 stub python：所有 run 调用立即成功（declare+applyFormat 不校验产出物，走完整收尾）。
   const stubDir = mkdtempSync(join(tmpdir(), 'ty-fastpy-'));
   const stubPy = join(stubDir, 'fastpython.py');
-  writeFileSync(stubPy, '#!/usr/bin/env python3\n');
+  writeFileSync(stubPy, '#!/usr/bin/env python3\nimport sys\nif len(sys.argv)>2 and sys.argv[1]=="-c" and "import json,sys" in sys.argv[2]:\n print(\'{"python":"3.11.0","openpyxl":"3.1.0"}\')\n');
   chmodSync(stubPy, 0o755);
   const realPython = process.env.WORKBENCH_PYTHON;
   process.env.WORKBENCH_PYTHON = stubPy;

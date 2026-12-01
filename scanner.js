@@ -43,6 +43,7 @@ const S = {
   dedupe: null,        // Word 优先：本次跳过多少个 PDF / 装订版副本
   ocrProgress: null,
   events: [],          // 最近若干条进度事件（含文件名），供界面滚动展示
+  warnings: [],        // 持久显示本次扫描的依赖告警，不随滚动事件淘汰
   newProjects: [],     // 本次扫描新发现的项目
   removedProjects: [], // 索引里有、磁盘上已不见的项目
   result: null,
@@ -70,6 +71,7 @@ export function status() {
     walk: S.walk,
     ocrProgress: S.ocrProgress,
     events: S.events.slice(-40),
+    warnings: S.warnings.slice(),
     newProjects: S.newProjects,
     removedProjects: S.removedProjects,
     result: S.result,
@@ -90,6 +92,12 @@ function findPython() {
       ...(process.platform === 'win32' ? ['Scripts', 'python.exe'] : ['bin', 'python3'])),
     pre: [],
   });
+  // 内置运行时的包集因平台和版本而异；只有实际导入扫描器各格式依赖成功才优先使用。
+  cands.push({
+    cmd: join(process.env.DSH_HOME || join(homedir(), '.dsh'), 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python',
+      ...(process.platform === 'win32' ? ['python.exe'] : ['bin', 'python3'])),
+    pre: [], requireScannerDeps: true,
+  });
   if (process.platform === 'win32') cands.push({ cmd: 'py', pre: ['-3'] });
   cands.push({ cmd: 'python3', pre: [] });
   cands.push({ cmd: 'python', pre: [] });
@@ -99,23 +107,33 @@ function findPython() {
 async function pythonWorks(cand) {
   return new Promise(resolve => {
     let done = false;
-    const finish = ok => { if (!done) { done = true; resolve(ok); } };
+    let timer;
+    const finish = ok => { if (!done) { done = true; clearTimeout(timer); resolve(ok); } };
     try {
-      const p = spawn(cand.cmd, [...cand.pre, '-c', 'import sys;print(sys.version_info[0])'], {
+      // yaml 只用于可选 OCR 配置；docx、openpyxl、xlrd、fitz 分别负责主要文档格式。
+      // 旧候选仍保留仅验证 Python 3 的兼容行为。
+      const probe = cand.requireScannerDeps
+        ? 'import sys; import docx, openpyxl, xlrd, fitz; print(sys.version_info[0])'
+        : 'import sys;print(sys.version_info[0])';
+      const p = spawn(cand.cmd, [...cand.pre, '-c', probe], {
         windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'],
       });
       let out = '';
       p.stdout.on('data', d => { out += d.toString(); });
       p.on('error', () => finish(false));
       p.on('close', code => finish(code === 0 && out.trim() === '3'));
-      setTimeout(() => { try { p.kill(); } catch (e) {} finish(false); }, 4000);
+      timer = setTimeout(() => { try { p.kill(); } catch (e) {} finish(false); }, 4000);
     } catch (e) { finish(false); }
   });
 }
 
 async function resolvePython() {
   for (const c of findPython()) {
-    if (await pythonWorks(c)) return c;
+    if (await pythonWorks(c)) {
+      // 不改变显式配置、工作台 venv 和系统 Python 的选择顺序；单独检查并报告格式支持。
+      const depsVerified = c.requireScannerDeps || await pythonWorks({ ...c, requireScannerDeps: true });
+      return { ...c, depsVerified };
+    }
   }
   return null;
 }
@@ -303,6 +321,8 @@ export async function startScan(opts) {
   if (S.running) return { ok: true, already: true, id: S.id, status: status() };
 
   const py = await resolvePython();
+  // 探测期间另一个请求可能已启动任务；再次检查以防并发开启两个扫描。
+  if (S.running) return { ok: true, already: true, id: S.id, status: status() };
   if (!py) {
     return { ok: false, error: '未找到可用的 Python 3（可设置环境变量 DSH_PYTHON 指向 python.exe）' };
   }
@@ -320,6 +340,8 @@ export async function startScan(opts) {
   S.walk = null;
   S.ocrProgress = null;
   S.events = [];
+  S.warnings = py.depsVerified ? [] : ['未能确认 Python 已具备 docx、openpyxl、xlrd、fitz 全部依赖；部分文档抽取或索引导出可能不可用。'];
+  for (const text of S.warnings) pushEvent({ ev: 'warning', text });
   S.newProjects = [];
   S.removedProjects = [];
   S.result = null;
