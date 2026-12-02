@@ -3,49 +3,18 @@
 // 只探测、不安装、不修改环境，也不读取任何凭据内容。
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
-import { diagnosePythonEnvironmentAsync } from './python-environment.js';
+import { diagnosePythonEnvironmentAsync, probePythonModulesAsync } from './python-environment.js';
 import { diagnoseBrowserChannel } from './browser-discovery.js';
 import { findTycpv, createCliAuth } from './cli-auth.js';
 
 const SCANNER_MODULES = ['docx', 'openpyxl', 'xlrd', 'fitz'];
-
-// 探测单个解释器是否可导入指定模块；返回 { modules, error } ，不抛异常。
-function probeModulesAsync(executable, modules, options = {}) {
-  return new Promise(resolve => {
-    const code = [
-      'import json,sys',
-      'out={}',
-      ...modules.map(m => `try:\n import ${m}\n out["${m}"]=True\nexcept Exception:\n out["${m}"]=False`),
-      'print(json.dumps(out))',
-    ].join('\n');
-    let child, timer, out = '', err = '';
-    const finish = result => { if (child) { clearTimeout(timer); } resolve(result); };
-    const onAbort = () => { try { child?.kill('SIGKILL'); } catch {} finish({ modules: {}, error: 'cancelled' }); };
-    if (options.signal?.aborted) return onAbort();
-    try {
-      child = spawn(executable, ['-c', code], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (e) { finish({ modules: {}, error: String((e && e.message) || e) }); return; }
-    options.signal?.addEventListener('abort', onAbort, { once: true });
-    if (options.signal?.aborted) return onAbort();
-    timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish({ modules: {}, error: 'timeout' }); }, options.timeout ?? 8000);
-    child.stdout.on('data', d => { out += d.toString(); });
-    child.stderr.on('data', d => { err += d.toString(); });
-    child.on('error', e => finish({ modules: {}, error: String((e && e.message) || e) }));
-    child.on('close', status => {
-      clearTimeout(timer);
-      if (status !== 0) return finish({ modules: {}, error: (err || '').trim() || ('exit ' + status) });
-      try { finish({ modules: JSON.parse((out || '').trim()) }); }
-      catch { finish({ modules: {}, error: 'probe 输出无法解析' }); }
-    });
-  });
-}
 
 // 找一个能导入 openpyxl 的解释器，找不到再退回 PATH 上的 python3/python 做扫描依赖探测。
 async function resolveScannerRuntime(signal) {
   const python = await diagnosePythonEnvironmentAsync({ signal });
   if (python.ok) return { executable: python.executable };
   for (const name of (process.platform === 'win32' ? ['python.exe', 'python3.exe'] : ['python3', 'python'])) {
-    const probe = await probeModulesAsync(name, ['docx'], { signal });
+    const probe = await probePythonModulesAsync(name, ['docx'], { signal });
     if (probe.modules && typeof probe.modules.docx === 'boolean') return { executable: name };
   }
   return { executable: null };
@@ -95,24 +64,30 @@ export async function diagnoseEnvironment(options = {}) {
   };
 
   // 3. tycpv（天源 CLI 导出）
+  // 就绪 = 可执行文件存在 **且** 本地凭据授权通过；只找到二进制但未授权时不能报「就绪」。
   const tycpvBin = findTycpv();
   let tycpvStatus = null;
   if (tycpvBin) { try { tycpvStatus = createCliAuth().status(); } catch { tycpvStatus = null; } }
+  const tycpvInstalled = !!tycpvBin;
+  const tycpvAuthenticated = !!(tycpvStatus && tycpvStatus.authenticated);
   result.tycpv = {
-    ok: !!tycpvBin,
-    authenticated: !!(tycpvStatus && tycpvStatus.authenticated),
+    ok: tycpvInstalled && tycpvAuthenticated,
+    installed: tycpvInstalled,
+    authenticated: tycpvAuthenticated,
     binPath: tycpvBin || null,
-    reason: tycpvBin ? (tycpvStatus && tycpvStatus.reason) || null : '未找到 tycpv',
-    guidance: tycpvBin
-      ? (tycpvStatus && tycpvStatus.authenticated ? null : 'tycpv 未完成授权：在工作台「天源对接」页点「授权 CLI」，或在终端运行 tycpv login。')
-      : '天源 CLI 导出需要 tycpv：单独安装并登录，或设置环境变量 TYCPV_BIN 指向 tycpv（Windows 为 tycpv.cmd）。',
+    reason: !tycpvInstalled
+      ? '未找到 tycpv'
+      : (tycpvStatus && tycpvStatus.reason) || (tycpvAuthenticated ? null : 'tycpv 已安装但尚未完成授权'),
+    guidance: !tycpvInstalled
+      ? '天源 CLI 导出需要 tycpv：单独安装并登录，或设置环境变量 TYCPV_BIN 指向 tycpv（Windows 为 tycpv.cmd）。'
+      : (tycpvAuthenticated ? null : 'tycpv 未完成授权：在工作台「天源对接」页点「授权 CLI」，或在终端运行 tycpv login。'),
   };
 
   // 4. 扫描依赖（docx/openpyxl/xlrd/fitz）
   const scanner = await resolveScannerRuntime(signal);
   let scannerModules = null;
   if (scanner.executable) {
-    const probe = await probeModulesAsync(scanner.executable, SCANNER_MODULES, { signal });
+    const probe = await probePythonModulesAsync(scanner.executable, SCANNER_MODULES, { signal });
     scannerModules = probe.modules && Object.keys(probe.modules).length ? probe.modules : null;
   }
   const scannerOk = !!scannerModules && SCANNER_MODULES.every(m => scannerModules[m]);

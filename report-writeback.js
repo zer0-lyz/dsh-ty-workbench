@@ -36,7 +36,7 @@ function pageExpr(body) {
 }
 
 /** 读一批节点正文：返回 [{itemId, text(对象或null), itemType}] */
-export async function readContents({ projectId, companyId, itemIds, bin } = {}) {
+export async function readContents({ projectId, companyId, itemIds, bin, profile } = {}) {
   if (!Array.isArray(itemIds) || itemIds.length === 0) throw new Error('readContents: itemIds 不能为空');
   const expr = pageExpr(`
     const res = await __api("/ty/api/report/config/item/content/batch", {
@@ -51,17 +51,17 @@ export async function readContents({ projectId, companyId, itemIds, bin } = {}) 
     if (res.code !== 200) return JSON.stringify({ __err: res.code, msg: res.msg });
     return JSON.stringify(Array.isArray(res.data) ? res.data : []);
   `);
-  const out = await evalInPage(expr, { bin });
+  const out = await evalInPage(expr, { bin, profile });
   return parseJson(out, '读取节点正文失败');
 }
 
 /** 取节点级编辑锁。返回 {acquired:boolean, holder?:string} */
-export async function acquireLock({ projectId, companyId, itemId, bin } = {}) {
+export async function acquireLock({ projectId, companyId, itemId, bin, profile } = {}) {
   const expr = pageExpr(`
     const res = await __api(${JSON.stringify(`${LOCK_BASE}/acquire/`)} + encodeURIComponent(${JSON.stringify(String(projectId))}) + "/" + encodeURIComponent(${JSON.stringify(String(companyId))}) + "/" + encodeURIComponent(${JSON.stringify(String(itemId))}), { method: "POST" });
     return JSON.stringify(res);
   `);
-  const out = await evalInPage(expr, { bin });
+  const out = await evalInPage(expr, { bin, profile });
   const res = parseJson(out, '获取编辑锁失败');
   if (res.code !== 200) return { acquired: false, detail: res.msg || ('code ' + res.code) };
   const d = res.data || {};
@@ -70,12 +70,12 @@ export async function acquireLock({ projectId, companyId, itemId, bin } = {}) {
 }
 
 /** 释放节点级编辑锁。失败不抛，交由上层记录。 */
-export async function releaseLock({ projectId, companyId, itemId, bin } = {}) {
+export async function releaseLock({ projectId, companyId, itemId, bin, profile } = {}) {
   const expr = pageExpr(`
     const res = await __api(${JSON.stringify(`${LOCK_BASE}/release/`)} + encodeURIComponent(${JSON.stringify(String(projectId))}) + "/" + encodeURIComponent(${JSON.stringify(String(companyId))}) + "/" + encodeURIComponent(${JSON.stringify(String(itemId))}), { method: "POST" });
     return JSON.stringify(res);
   `);
-  const out = await evalInPage(expr, { bin });
+  const out = await evalInPage(expr, { bin, profile });
   try { return parseJson(out, '释放编辑锁失败'); } catch (e) { return { code: -1, msg: String(e.message) }; }
 }
 
@@ -87,7 +87,7 @@ export async function releaseLock({ projectId, companyId, itemId, bin } = {}) {
  * @param {string} p.itemId
  * @param {object} p.text  已解析的 doc 树对象（不是字符串）
  */
-export async function saveNode({ projectId, companyId, itemId, text, record, bin } = {}) {
+export async function saveNode({ projectId, companyId, itemId, text, record, bin, profile } = {}) {
   if (!text || typeof text !== 'object') throw new Error('saveNode: text 必须是 doc 树对象');
   // 前端 q=：const g = { ...u.moduleContent, text: JSON.stringify(rtfContent), companyId, projectId };
   // moduleContent 就是 content/batch 返回的整条记录，所以必须展开整条记录，
@@ -102,7 +102,7 @@ export async function saveNode({ projectId, companyId, itemId, text, record, bin
     });
     return JSON.stringify(res);
   `);
-  const out = await evalInPage(expr, { bin });
+  const out = await evalInPage(expr, { bin, profile });
   const res = parseJson(out, '保存节点失败');
   if (res.code !== 200) throw new Error('保存节点失败：' + (res.msg || ('code ' + res.code)));
   if (!res.data) throw new Error('保存节点失败：服务端未返回数据');
@@ -137,6 +137,7 @@ export async function applyWriteback({
   confirm,
   onProgress,
   bin,
+  profile,
 } = {}) {
   if (confirm !== true) throw new Error('写回未获授权：必须显式传 confirm=true');
   // 并发校验的期望哈希有两个来源：
@@ -161,7 +162,7 @@ export async function applyWriteback({
     throw new Error('线上节点树已变化（' + beforeSha.slice(0, 12) + ' ≠ 基线 ' + expectedSha.slice(0, 12) + '），已中止写回');
   }
 
-  await openTyHost(projectId, { bin });
+  await openTyHost(projectId, { bin, profile });
 
   const applied = [];
   const skipped = [];
@@ -172,7 +173,7 @@ export async function applyWriteback({
     const label = itemId || '(未知节点)';
     try {
       if (!itemId) { skipped.push({ itemId: label, reason: '缺少 itemId' }); continue; }
-      const rows = await readContents({ projectId, companyId, itemIds: [itemId], bin });
+      const rows = await readContents({ projectId, companyId, itemIds: [itemId], bin, profile });
       const row = rows.find(r => String(r.itemId) === itemId) || rows[0];
       if (!row) { skipped.push({ itemId: label, reason: '线上读不到该节点' }); continue; }
       const original = typeof row.text === 'string' ? JSON.parse(row.text) : row.text;
@@ -215,16 +216,16 @@ export async function applyWriteback({
         if (!next) { skipped.push({ itemId: label, reason: '段落在线上节点里对不上' }); continue; }
       }
 
-      const lock = await acquireLock({ projectId, companyId, itemId, bin });
+      const lock = await acquireLock({ projectId, companyId, itemId, bin, profile });
       if (!lock.acquired) { skipped.push({ itemId: label, reason: '拿不到编辑锁：' + (lock.holder || lock.detail || '') }); continue; }
       try {
-        await saveNode({ projectId, companyId, itemId, text: next, record: row, bin });
+        await saveNode({ projectId, companyId, itemId, text: next, record: row, bin, profile });
       } finally {
-        await releaseLock({ projectId, companyId, itemId, bin });
+        await releaseLock({ projectId, companyId, itemId, bin, profile });
       }
 
       // 边界 4：写后重读逐字核对
-      const check = await readContents({ projectId, companyId, itemIds: [itemId], bin });
+      const check = await readContents({ projectId, companyId, itemIds: [itemId], bin, profile });
       const cText = typeof check[0].text === 'string' ? JSON.parse(check[0].text) : check[0].text;
       const got = blockText(cText, blockIndex);
       if (kind === 'insertion') {

@@ -111,6 +111,46 @@ function probeAsync(executable, { cwd, env, timeout, signal }) {
 }
 
 /**
+ * 探测一个解释器能否导入一组模块（如后处理/扫描/文档解析依赖）。
+ * 返回 { modules: { <name>: boolean }, error: string|null }，不抛异常；
+ * signal 中止时返回 { modules: {}, error: 'cancelled' }。
+ * 与 openpyxl 就绪探测（diagnosePythonEnvironmentAsync）分离：那个只关心「能不能跑后处理」，
+ * 这个关心「扫描/文档解析所需的整组依赖」是否齐全，避免拿 openpyxl 一个包冒充全部就绪。
+ */
+export function probePythonModulesAsync(executable, modules, options = {}) {
+  const names = [...new Set((modules || []).filter(m => typeof m === 'string' && m.trim()))];
+  if (!names.length) return Promise.resolve({ modules: {}, error: null });
+  const code = [
+    'import json',
+    'out={}',
+    ...names.map(m => 'try:\n import ' + m + '\n out[' + JSON.stringify(m) + ']=True\nexcept Exception:\n out[' + JSON.stringify(m) + ']=False'),
+    'print(json.dumps(out))',
+  ].join('\n');
+  const timeout = options.timeoutMs ?? options.timeout ?? 8000;
+  return new Promise(resolve => {
+    let child, timer, out = '', err = '';
+    const finish = r => { clearTimeout(timer); resolve(r); };
+    const onAbort = () => { try { child?.kill('SIGKILL'); } catch {} finish({ modules: {}, error: 'cancelled' }); };
+    if (options.signal?.aborted) return onAbort();
+    try {
+      child = spawn(executable, ['-c', code], { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    } catch (e) { finish({ modules: {}, error: String((e && e.message) || e) }); return; }
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    if (options.signal?.aborted) return onAbort();
+    timer = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} finish({ modules: {}, error: 'timeout' }); }, timeout);
+    child.stdout.on('data', d => { out += d.toString(); });
+    child.stderr.on('data', d => { err += d.toString(); });
+    child.on('error', e => finish({ modules: {}, error: String((e && e.message) || e) }));
+    child.on('close', status => {
+      clearTimeout(timer);
+      if (status !== 0) return finish({ modules: {}, error: (err || '').trim() || ('exit ' + status) });
+      try { finish({ modules: JSON.parse((out || '').trim()) }); }
+      catch { finish({ modules: {}, error: 'probe 输出无法解析' }); }
+    });
+  });
+}
+
+/**
  * Asynchronously discover Python >=3.10 with openpyxl, without shell or installation.
  * Options: env, cwd, platform, timeoutMs (per candidate), venvPaths, homeDir,
  * signal (AbortSignal). Checks DSH_WORKBENCH_PYTHON, WORKBENCH_PYTHON,

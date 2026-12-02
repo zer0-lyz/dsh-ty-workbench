@@ -9574,6 +9574,10 @@ window.__ModuleLoader__.load({
             ? h(Btn, { className: 'sm', disabled: agentBusy, onClick: () => onAgentFix && onAgentFix(diag.summary.missing.map(x => ({ 'Python+openpyxl': 'python', 'OpenCLI': 'opencli', 'tycpv': 'tycpv', '扫描依赖': 'scanner' }[x]))) }, agentBusy ? '正在询问…' : '交给模型排障')
             : null,
         ),
+        (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
+          ? h('p', { className: 'wb-hint', style: { margin: '8px 0 0' } },
+            '「交给模型排障」只把上面自检的「状态 + 缺项」脱敏后发给模型（不含路径、目录、项目数据或凭据），返回可核对的建议，不会自动执行任何命令。')
+          : null,
       );
     }
 
@@ -9647,6 +9651,24 @@ window.__ModuleLoader__.load({
         } catch (e) { toast('保存失败：' + ((e && e.message) || e), 'danger'); }
         setDirBusy(false);
       };
+      // 从环境自检里取 opencli 探测到的 profile 清单（若已检测），展示可选目标；
+      // 没有诊断数据时保持手填，不强求一定有列表（部分 opencli 版本/无扩展环境枚举不到）。
+      const browserProfilePicker = () => {
+        const pro = envDiag && envDiag.opencli && Array.isArray(envDiag.opencli.profiles) ? envDiag.opencli.profiles : [];
+        if (!pro.length) return null;
+        const label = p => p.alias || p.id;
+        const cur = (profileDraft || '').trim();
+        return h('div', { className: 'wb-hint', style: { marginBottom: 8 } },
+          h('div', { style: { marginBottom: 4 } }, '检测到的可用浏览器上下文（点击填入）：'),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+            pro.map(p => h('button', {
+              key: p.id, type: 'button', className: 'wb-btn sm',
+              style: cur === String(p.id) || (p.alias && cur === String(p.alias)) ? { outline: '2px solid var(--dsw-alias-primary,#2f6fed)' } : {},
+              onClick: () => setProfileDraft(p.alias || String(p.id)),
+            }, label(p) + (p.connected ? '（已连接）' : ''))),
+          ),
+        );
+      };
       const saveNow = async () => {
         setSaveInfo('正在写盘…');
         try {
@@ -9690,17 +9712,29 @@ window.__ModuleLoader__.load({
           });
           const d = await r.json().catch(() => ({}));
           if (!r.ok || (d.ok === false && d.error)) throw new Error(d.error || ('HTTP ' + r.status));
-          if (d.ok) {
-            const missing = [];
-            if (d.python && !d.python.ok) missing.push('Python');
-            if (d.opencli && !d.opencli.ok) missing.push('OpenCLI');
-            if (missing.length) { setFixInfo('部分已尝试，但 ' + missing.join('、') + ' 仍未就绪，请查看提示。'); toast('修复未完全成功', 'warn'); }
-            else { setFixInfo('运行环境已就绪。'); toast('运行环境修复完成', 'ok'); }
-            await runEnvDiag();
+          // 失败信息可能藏在各目标的结果里（reason + log），不能只读顶层 d.error。
+          const problems = [];
+          const targetName = { python: 'Python', opencli: 'OpenCLI' };
+          for (const key of ['python', 'opencli']) {
+            const t = d[key];
+            if (t && t.ok === false) {
+              let why = (t.reason || '未说明原因');
+              const logs = Array.isArray(t.log) ? t.log.filter(Boolean).join(' · ') : '';
+              if (logs) why += '：' + logs;
+              problems.push(targetName[key] + ' 失败（' + why + '）');
+            }
+          }
+          if (problems.length) {
+            setFixInfo('修复未完成：' + problems.join('；'));
+            toast('修复未完全成功，详见下方提示', 'warn');
+          } else if (d.ok) {
+            setFixInfo('运行环境已就绪。');
+            toast('运行环境修复完成', 'ok');
           } else {
             setFixInfo('修复失败：' + ((d.error) || '未知错误'));
             toast('修复失败', 'danger');
           }
+          await runEnvDiag();
         } catch (e) {
           setFixInfo('修复失败：' + ((e && e.message) || e));
           toast('修复失败：' + ((e && e.message) || e), 'danger');
@@ -9810,10 +9844,13 @@ window.__ModuleLoader__.load({
           h(Btn, { variant: 'pri', disabled: dirBusy, onClick: () => saveBrowserProfile(profileDraft.trim()) }, dirBusy ? '保存中…' : '保存更改'),
           h(Btn, { disabled: dirBusy, onClick: () => { setProfileDraft(''); saveBrowserProfile(''); } }, '恢复默认'),
         ),
+        browserProfilePicker(),
         h('div', { className: 'wb-hint', style: { lineHeight: 1.9 } },
-          '浏览器通道用 opencli 驱动你的浏览器；这里填 opencli 的 profile（别名或 contextId，可用 opencli profile list 查看）以指定用哪个浏览器上下文。',
+          '浏览器通道用 opencli 驱动你的浏览器；这里填 opencli 的 profile（别名或 contextId）以指定用哪个浏览器上下文。',
           h('br'),
           '工作台本身不区分 Chrome / Edge 品牌——实际用哪个浏览器，取决于 opencli 扩展装在了哪个浏览器上。留空则用 opencli 的默认浏览器。',
+          h('br'),
+          '注意：保存成功只表示配置已记录，不等于该 profile 一定存在、已连接或已生效——以「运行环境自检」里 OpenCLI 的实时状态为准。',
         ),
         Sub('通知'),
         h('div', { className: 'wb-row', style: { marginBottom: 0 } },

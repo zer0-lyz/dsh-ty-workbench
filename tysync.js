@@ -48,29 +48,45 @@ async function loadBrowserBridge() {
   return mod;
 }
 
-/** 动态加载 opencli 的 profile 模块（含 alias→contextId 解析），避免硬依赖内部路径。 */
+/**
+ * 动态加载 opencli 的 profile 模块（含 alias→contextId 解析），避免硬依赖内部路径。
+ * 成功返回 { mod }；失败返回 { error }（不抛错，由调用方按「是否指定 profile」决定是否拒绝）。
+ */
 async function loadProfileModule() {
   const root = resolveOpencliRoot();
-  if (!root) throw new Error('没找到 opencli（可用环境变量 DSH_OPENCLI_ROOT 指定包根目录）');
+  if (!root) return { error: '没找到 opencli（可用环境变量 DSH_OPENCLI_ROOT 指定包根目录）' };
   const entry = join(root, 'dist', 'src', 'browser', 'profile.js');
-  if (!existsSync(entry)) return null; // 老版本 opencli 没有 profile 机制，降级为不指定
+  if (!existsSync(entry)) return { error: '当前 opencli 版本不支持 profile 机制（缺少 ' + entry + '）' };
   const mod = await import(pathToFileURL(entry).href);
-  if (!mod || typeof mod.resolveProfileSelection !== 'function') return null;
-  return mod;
+  if (!mod || typeof mod.resolveProfileSelection !== 'function') return { error: '当前 opencli 版本不兼容：没有导出 resolveProfileSelection' };
+  return { mod };
 }
 
 /**
  * 把工作台 browserProfile 配置映射为 connect() 的路由参数。
  * 与 opencli CLI 的 `--profile` 语义完全一致：
- *  - 有值 → resolveProfileSelection 做 alias→contextId 解析，显式硬 pin（contextId）；
- *  - 空值 → 返回 {}，由 connect 内部用 defaultContextId（preferred）仲裁。
+ *  - 有值 → resolveProfileSelection 做 alias→contextId 解析，显式硬 pin（contextId）。
+ *    只要用户指定了 profile，任何无法解析/无法硬 pin 的情况都抛错拒绝执行，
+ *    **绝不静默退回默认浏览器**（避免写到另一个账号的浏览器上下文）。
+ *  - 空值 → 返回 {}，由 connect 内部用 defaultContextId（preferred）仲裁（自动选择）。
  */
 async function profileConnectParams(profile) {
   const p = profile == null ? '' : String(profile).trim();
-  const mod = await loadProfileModule();
-  if (!p || !mod) return {};
+  if (!p) return {}; // 未指定 → 自动选择
+  const loaded = await loadProfileModule();
+  if (!loaded.mod) {
+    throw new Error('已指定浏览器标识「' + p + '」，但' + (loaded.error || 'opencli 无法提供 profile 解析') + '，无法确认目标浏览器，已停止（不会改用默认浏览器）。请升级 opencli 或清空浏览器标识以使用自动选择。');
+  }
+  const mod = loaded.mod;
   const selection = mod.resolveProfileSelection(p);
-  return (mod.profileRouteParams && mod.profileRouteParams(selection)) || {};
+  if (!selection || !selection.contextId || selection.source !== 'explicit') {
+    throw new Error('无法解析浏览器标识「' + p + '」（opencli 未返回明确目标），已停止（不会改用默认浏览器）。请检查该标识是否存在。');
+  }
+  const params = (typeof mod.profileRouteParams === 'function' && mod.profileRouteParams(selection)) || {};
+  if (!params.contextId) {
+    throw new Error('无法把浏览器标识「' + p + '」映射为硬 pin 的 contextId（opencli 未返回连接参数），已停止（不会改用默认浏览器）。');
+  }
+  return params;
 }
 
 /** 只取有值的字段，空值一律不写（避免把线上已有内容清空）。 */
@@ -755,9 +771,10 @@ function makeCdp(page) {
 /** 打开（或复用）天源标签页，返回一个可用的 opencli page。 */
 async function openSyncPage(opts) {
   const o = opts || {};
+  const routeParams = await profileConnectParams(o.profile); // 指定 profile 无法解析时在这里抛错，不创建 bridge
   const { BrowserBridge } = await loadBrowserBridge();
   const bridge = new BrowserBridge();
-  const page = await bridge.connect({ session: o.session || 'dsh-sync', ...(await profileConnectParams(o.profile)) });
+  const page = await bridge.connect({ session: o.session || 'dsh-sync', ...routeParams });
   // 切到天源：已有天源标签就复用（page.goto 会在当前租约页里导航）
   await page.goto('https://ty.zhrdc.net/project/my');
   return { bridge, page };

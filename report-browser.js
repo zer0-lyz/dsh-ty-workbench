@@ -238,32 +238,45 @@ async function withBridgeRecovery(fn, { bin, onLog } = {}) {
 // ---------------- 页面准备（串行 + 复用） ----------------
 // companies / probe 两个路由在前端是并发发的，首次都没有页面时会各自 open 一个标签页。
 // 这里用一个进程内的串行锁把"准备页面"合并成一次，并把打开的 page id 记下来供结束后关闭。
-let PREP = { projectId: '', promise: null, pages: [] };
+// 锁与页面列表按「项目 + 浏览器目标」隔离：切换 profile 后不复用旧目标的准备结果，
+// 否则可能跳过新浏览器上下文的页面准备，甚至关闭错目标里打开的标签页。
+function prepKey(projectId, opts) {
+  const profile = opts && opts.profile ? String(opts.profile).trim() : '';
+  return String(projectId) + '\u0000' + profile;
+}
+
+// PREP 只存「当前项目 + 当前浏览器目标」的准备锁；每个打开的临时页单独记它自己的
+// profile，关闭时用各自记录的目标去关，避免把 A 浏览器开的页用 B 的目标去关。
+let PREP = { key: '', projectId: '', profile: '', promise: null };
+let OWNED_PAGES = [];   // [{ id, profile }]
 
 async function prepare(projectId, opts) {
-  const key = String(projectId);
-  if (PREP.projectId === key && PREP.promise) return PREP.promise;
+  const key = prepKey(projectId, opts);
+  if (PREP.key === key && PREP.promise) return PREP.promise;
   const promise = (async () => {
     await ensureBound(opts);
-    const host = await openTyHost(key, opts);
-    if (host && host.openedPage) PREP.pages.push(host.openedPage);
+    const host = await openTyHost(String(projectId), opts);
+    if (host && host.openedPage) OWNED_PAGES.push({ id: String(host.openedPage), profile: (opts && opts.profile) || '' });
     touchIdle();
     return host;
   })();
-  PREP = { projectId: key, promise, pages: PREP.pages };
+  PREP = { key, projectId: String(projectId), profile: (opts && opts.profile) || '', promise };
   // 失败时清掉锁，让下次重试可以重新准备
-  promise.catch(() => { if (PREP.projectId === key && PREP.promise === promise) PREP = { projectId: '', promise: null, pages: PREP.pages }; });
+  promise.catch(() => { if (PREP.key === key && PREP.promise === promise) PREP = { key: '', projectId: '', profile: '', promise: null }; });
   return promise;
 }
 
-// 关闭本次为此项目打开的所有临时标签页
+// 关闭本次打开的所有临时标签页。不传 profile 时全部关闭（各页用自己的目标关）；
+// 传 profile 时只关属于该目标的页。导出进行中（ACTIVE>0）不关。
 export async function releasePages({ bin, profile } = {}) {
-  if (ACTIVE > 0) return { closed: 0, busy: true };   // 导出进行中：不能关
-  const pages = PREP.pages.slice();
-  PREP = { projectId: '', promise: null, pages: [] };
+  if (ACTIVE > 0) return { closed: 0, busy: true };
+  const target = profile == null ? '' : String(profile).trim();
+  const mine = target ? OWNED_PAGES.filter(p => p.profile === target) : OWNED_PAGES;
+  const rest = target ? OWNED_PAGES.filter(p => p.profile !== target) : [];
+  OWNED_PAGES = rest;
   let n = 0;
-  for (const pg of pages) {
-    const r = await closeOwnedTab(pg, { bin, profile });
+  for (const pg of mine) {
+    const r = await closeOwnedTab(pg.id, { bin, profile: pg.profile || target });
     if (r.closed) n += 1;
   }
   return { closed: n };
@@ -280,7 +293,7 @@ function touchIdle() {
   IDLE_TIMER = setTimeout(() => {
     IDLE_TIMER = null;
     if (ACTIVE > 0) return;
-    if (!PREP.pages.length) return;
+    if (!OWNED_PAGES.length) return;
     releasePages().catch(() => {});
   }, IDLE_MS);
   if (IDLE_TIMER.unref) IDLE_TIMER.unref();
@@ -510,7 +523,7 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
     const cc = await closeOwnedTab(host.openedPage, { bin, profile });
     if (cc.closed) log('已关闭本次导出临时打开的标签页');
   }
-  PREP = { projectId: '', promise: null, pages: [] };
+  PREP = { key: '', projectId: '', profile: '', promise: null };
 
   out.ok = out.errors.length === 0 && out.files.length > 0;
   return out;

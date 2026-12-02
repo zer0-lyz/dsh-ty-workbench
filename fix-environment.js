@@ -19,7 +19,7 @@ import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
-import { diagnosePythonEnvironmentAsync } from './python-environment.js';
+import { diagnosePythonEnvironmentAsync, probePythonModulesAsync } from './python-environment.js';
 import { resolveOpencliBin } from './opencli-discovery.js';
 
 const MAX_OUTPUT = 2 * 1024 * 1024;      // 单个进程 stdout+stderr 合计上限
@@ -30,6 +30,17 @@ const VENV_DIR = () => join(homedir(), '.dsh', 'workbench-venv');
 const venvPython = (win) => join(VENV_DIR(), win ? 'Scripts' : 'bin', win ? 'python.exe' : 'python3');
 // 后处理需要的最小组；扫描/文档解析还要 docx/xlrd/fitz，一并装上（不装也不影响后处理）。
 const PY_PACKAGES = ['openpyxl', 'python-docx', 'xlrd', 'PyMuPDF'];
+
+// 扫描/文档解析依赖的 import 名 → 状态判定。PyMuPDF 的导入名是 fitz，而不是包名。
+const SCAN_MODULES = ['docx', 'openpyxl', 'xlrd', 'fitz'];
+
+// 用实际解释器逐项探测整组扫描依赖，返回 { ok, missing, probeError }。
+async function checkScanModules(pyBin, { signal }) {
+  const probe = await probePythonModulesAsync(pyBin, SCAN_MODULES, { signal });
+  const modules = probe.modules || {};
+  const missing = SCAN_MODULES.filter(m => !modules[m]);
+  return { ok: missing.length === 0, missing, probeError: probe.error || null };
+}
 
 // ---------- 子进程执行 ----------
 // 返回 { code, stdout, stderr, timedOut, spawnError }；signal 中止则 code === 'ABORT'。
@@ -122,12 +133,17 @@ async function fixPython({ signal, onProgress } = {}) {
   const pyBin = venvPython(win);
   const logLine = (prefix, r) => prefix + (r.code === 'ABORT' ? '（已取消）' : '（exit ' + r.code + '）\n' + logTail(r));
 
-  // 已存在可用 venv 时先验一下：能 import openpyxl 就直接返回，不必重装。
+  // 已存在可用 venv 时先验一下：后处理（openpyxl）与扫描/文档解析整组依赖都齐才直接返回。
+  // 只验 openpyxl 会漏掉缺 docx/xlrd/fitz 的情况，扫描/知识库/文档解析会默默不可用。
   if (existsSync(pyBin)) {
     const already = await diagnosePythonEnvironmentAsync({ signal, env: { ...process.env, DSH_WORKBENCH_PYTHON: pyBin, WORKBENCH_PYTHON: '', PYTHON: '' } });
     if (already.ok) {
-      log('工作台 Python 环境已就绪（' + (already.pythonVersion || '') + ' + openpyxl ' + (already.openpyxlVersion || '') + '），无需重装。');
-      return { ok: true, executable: pyBin, pythonVersion: already.pythonVersion, openpyxlVersion: already.openpyxlVersion, log: [] };
+      const scan = await checkScanModules(pyBin, { signal });
+      if (scan.ok) {
+        log('工作台 Python 环境已就绪（' + (already.pythonVersion || '') + '，后处理与扫描依赖齐全），无需重装。');
+        return { ok: true, executable: pyBin, pythonVersion: already.pythonVersion, openpyxlVersion: already.openpyxlVersion, scanModules: SCAN_MODULES, log: [] };
+      }
+      log('后处理依赖已就绪，但扫描/文档解析还缺：' + scan.missing.map(m => ({ docx: 'python-docx', openpyxl: 'openpyxl', xlrd: 'xlrd', fitz: 'PyMuPDF' }[m])).join('、') + '，继续补齐…');
     }
   }
 
@@ -158,13 +174,20 @@ async function fixPython({ signal, onProgress } = {}) {
   if (inst.code === 'ABORT') return { ok: false, executable: null, reason: 'cancelled', log: logs };
   if (inst.code !== 0) return { ok: false, executable: null, reason: 'pip-failed', log: logs };
 
-  // 验证：诊断器确认 openpyxl 就绪。
+  // 验证：先确认后处理（openpyxl）就绪，再确认扫描/文档解析整组依赖齐全。
+  // 二者都过才算「运行环境就绪」；任一缺项都要如实返回，不能只验 openpyxl 就报成功。
   const verified = await diagnosePythonEnvironmentAsync({ signal, env: { ...process.env, DSH_WORKBENCH_PYTHON: pyBin, WORKBENCH_PYTHON: '', PYTHON: '' } });
-  if (verified.ok) {
-    log('已就绪：Python ' + (verified.pythonVersion || '') + ' + openpyxl ' + (verified.openpyxlVersion || ''));
-    return { ok: true, executable: pyBin, pythonVersion: verified.pythonVersion, openpyxlVersion: verified.openpyxlVersion, log: logs };
+  if (!verified.ok) {
+    return { ok: false, executable: null, reason: verified.reason || 'verify-failed', log: logs };
   }
-  return { ok: false, executable: null, reason: verified.reason || 'verify-failed', log: logs };
+  const scan = await checkScanModules(pyBin, { signal });
+  if (!scan.ok) {
+    const names = scan.missing.map(m => ({ docx: 'python-docx', openpyxl: 'openpyxl', xlrd: 'xlrd', fitz: 'PyMuPDF' }[m])).join('、');
+    logs.push('验证：后处理就绪，但扫描/文档解析仍缺 ' + names + (scan.probeError ? '（' + scan.probeError + '）' : ''));
+    return { ok: false, executable: pyBin, pythonVersion: verified.pythonVersion, openpyxlVersion: verified.openpyxlVersion, reason: 'scan-modules-missing', missingScanModules: scan.missing, log: logs };
+  }
+  log('已就绪：Python ' + (verified.pythonVersion || '') + '，后处理与扫描依赖齐全。');
+  return { ok: true, executable: pyBin, pythonVersion: verified.pythonVersion, openpyxlVersion: verified.openpyxlVersion, scanModules: SCAN_MODULES, log: logs };
 }
 
 // ---------- OpenCLI 修复 ----------

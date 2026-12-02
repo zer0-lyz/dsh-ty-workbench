@@ -713,11 +713,12 @@ async function captureOnlineFullNodes({ projectId, companyId, reportType, docume
   const ids = collectContentItemIds(document);
   if (!ids.length) throw new Error('线上节点里没有可抓取正文的内容节点');
   if (ids.length > MAX_FULL_ITEMS) throw new Error('内容节点数量超过上限（' + ids.length + '），完整版快照未保存');
-  await rb.openTyHost(projectId, await browserOpts());
+  const opts = await browserOpts();
+  await rb.openTyHost(projectId, opts);
   const items = [];
   for (let i = 0; i < ids.length; i += FULL_CONTENT_CHUNK) {
     const chunk = ids.slice(i, i + FULL_CONTENT_CHUNK);
-    const rows = await readContents({ projectId, companyId, itemIds: chunk });
+    const rows = await readContents({ projectId, companyId, itemIds: chunk, ...opts });
     const byId = new Map();
     for (const row of Array.isArray(rows) ? rows : []) {
       if (row && row.itemId != null) byId.set(String(row.itemId), row);
@@ -2969,6 +2970,7 @@ export function apply(ctx) {
             expectedSha256: entry.astSha256,
             locate: body.locate,
             confirm: true,
+            ...(await browserOpts()),
           });
           // 凭据一次性：写回成功即作废，同一批不允许重复提交。
           liveCompareTokens.delete(String(body.compareToken));
@@ -3032,6 +3034,7 @@ export function apply(ctx) {
             baseline: manifest,
             locate: body.locate,
             confirm: true,
+            ...(await browserOpts()),
           });
           return json({ ok: true, result });
         } catch (e) { return json({ ok: false, error: String(e.message || e) }, 400); }
