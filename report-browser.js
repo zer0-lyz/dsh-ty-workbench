@@ -12,6 +12,8 @@
 //  4. 单项失败不影响其余项，最终 ok 仅当全部成功。
 
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 
 import { resolveOpencliBin, opencliInvocation } from './opencli-discovery.js';
 export { resolveOpencliBin } from './opencli-discovery.js';
@@ -27,7 +29,7 @@ export function runOpencli(args, { timeout = 60000, bin } = {}) {
     if (!exe) { resolve({ code: -1, stdout: '', stderr: 'OPENCLI_NOT_FOUND' }); return; }
     let child;
     try {
-      const invocation = opencliInvocation(exe, args);
+      const invocation = opencliInvocation(exe, normalizeArgs(args, { exe }), { exe });
       child = spawn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) });
     } catch (e) {
       resolve({ code: -1, stdout: '', stderr: String(e && e.message || e) });
@@ -46,6 +48,66 @@ export function runOpencli(args, { timeout = 60000, bin } = {}) {
     child.on('error', (e) => done({ code: -1, stdout, stderr: stderr + String(e && e.message || e) }));
     child.on('close', (code) => done({ code: code == null ? -1 : code, stdout, stderr }));
   });
+}
+
+// ---------------- 版本适配 ----------------
+// opencli 2.0 起取消了 `browser <session> <cmd>` 的写法，改成 `browser <cmd> --session <name>`；
+// 本模块所有调用点都按 1.x 的位置参数写的。这里统一按实际版本改写，两种都兼容，
+// 免得用户装到哪个版本就会出现「unknown command 'dsh-report'」。
+let OPENCLI_VERSION = null;      // null = 还没探测；'' = 探测失败
+const MINOR_2 = /^v?2\./i;
+
+function parseVersion(text) {
+  const m = /(\d+)\.(\d+)\.(\d+)/.exec(String(text || ''));
+  return m ? { major: Number(m[1]), minor: Number(m[2]), patch: Number(m[3]), raw: m[0] } : null;
+}
+
+/** 同步读取 opencli 版本（只读 package.json，不跑进程，避免每次调用都多开一次）。 */
+function opencliVersion(exe) {
+  if (OPENCLI_VERSION !== null) return OPENCLI_VERSION;
+  try {
+    const bin = exe || resolveOpencliBin();
+    if (bin) {
+      const root = resolveOpencliRootFor(bin);
+      if (root) {
+        const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
+        const v = parseVersion(pkg && pkg.version);
+        if (v) { OPENCLI_VERSION = v; return OPENCLI_VERSION; }
+      }
+    }
+  } catch { /* 探测失败就走老写法 */ }
+  OPENCLI_VERSION = '';
+  return OPENCLI_VERSION;
+}
+
+function resolveOpencliRootFor(bin) {
+  let dir = dirname(bin);
+  for (let i = 0; i < 8; i++) {
+    try {
+      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'));
+      if (pkg && pkg.name === '@jackwener/opencli') return dir;
+    } catch { /* keep walking */ }
+    const parent = dirname(dir);
+    if (parent === dir) break;
+    dir = parent;
+  }
+  return null;
+}
+
+/** 把 1.x 风格的 `browser <session> ...` 改成目标版本认的形式。 */
+function normalizeArgs(args, { exe } = {}) {
+  if (!Array.isArray(args) || args[0] !== 'browser') return args;
+  const v = opencliVersion(exe);
+  const version2 = v && MINOR_2.test(v.raw);
+  if (!version2) return args;                       // 1.x：位置参数原样发
+  // 2.x：args[1] 若是会话名（不以 - 开头、且不是已知子命令），移到 --session
+  const second = args[1];
+  const known = new Set(['open', 'get', 'eval', 'wait', 'tab', 'state', 'click', 'type', 'scroll', 'screenshot', 'back', 'close', 'bind', 'list']);
+  if (typeof second === 'string' && second && !second.startsWith('-') && !known.has(second)) {
+    const rest = args.slice(2);
+    return ['browser', ...rest, '--session', second];
+  }
+  return args;
 }
 
 /** opencli 的输出常带升级提示尾巴，这里剥掉非 JSON 部分。 */
@@ -155,6 +217,34 @@ function isBridgeDown(text) {
   return /Browser Bridge extension not connected|extension is not connected|Extension: not connected|not connected yet/i.test(t);
 }
 
+// ---------------- doctor 结果解析 ----------------
+// opencli 1.x 的 doctor 打的是人类可读文本（`[OK] Extension: connected (v1.0.27)`），
+// 2.x 改成了纯 JSON（`{"ok":true,"data":{"extensionConnected":true,...}}`）。
+// 早先只按文本正则判断，装到 2.x 就永远判「扩展未连接」，即使实际连着。
+// 这里两种格式都认，JSON 优先。导出供自检/测试直接验证判定口径。
+export function parseDoctor(raw) {
+  const out = String(raw || '');
+  // 1) 文本形态
+  if (/\[OK\] Extension: connected/i.test(out)) return { ok: true, format: 'text' };
+  if (/\[MISSING\] Extension: not connected/i.test(out) || /Extension: not connected/i.test(out)) {
+    return { ok: false, format: 'text', detail: '扩展未连接到 opencli daemon' };
+  }
+  // 2) JSON 形态
+  const json = extractJson(out);
+  if (json) {
+    const data = json.data && typeof json.data === 'object' ? json.data : json;
+    const ext = data.extensionConnected;
+    const cli = data.cliVersion ? ' (opencli ' + data.cliVersion + ')' : '';
+    if (ext === true) return { ok: true, format: 'json', cli };
+    if (ext === false) {
+      const daemon = data.daemonRunning === false ? 'daemon 未运行' : '扩展未连接到 opencli daemon';
+      const detail = (json.issues || []).map((i) => (i && (i.message || i.code)) || '').filter(Boolean).join('；');
+      return { ok: false, format: 'json', detail: daemon + (detail ? '：' + detail : '') };
+    }
+  }
+  return { ok: false, format: 'unknown', detail: out.trim().slice(0, 200) || '无法确认扩展连接状态' };
+}
+
 // ---------------- 桥接自愈 ----------------
 // 实测：Chrome 的 MV3 service worker 会被回收，扩展随之与 daemon 断开。
 // 此时 `opencli daemon restart` 能让扩展在 1~2 秒内自动重连（实测 1.2s）。
@@ -176,11 +266,11 @@ async function recoverBridge({ bin } = {}) {
       for (let i = 0; i < 12; i++) {
         await new Promise((res) => setTimeout(res, 500));
         const d = await runOpencli(['doctor'], { timeout: 15000, bin });
-        const out = String(d.stdout || '') + String(d.stderr || '');
-        if (/\[OK\] Extension: connected/i.test(out)) return { ok: true, ms: (i + 1) * 500 };
-        if (/\[MISSING\] Extension: not connected/i.test(out)) continue;
+        if (d.code === 0 && parseDoctor(String(d.stdout || '')).ok) return { ok: true, ms: (i + 1) * 500 };
       }
-      return { ok: false, detail: 'daemon 已重启但扩展仍未连上' };
+      const last = await runOpencli(['doctor'], { timeout: 15000, bin });
+      const info = parseDoctor(String(last.stdout || ''));
+      return { ok: false, detail: 'daemon 已重启但扩展仍未连上' + (info.detail ? '：' + info.detail : '') };
     } catch (e) {
       return { ok: false, detail: String((e && e.message) || e) };
     } finally {
@@ -194,11 +284,12 @@ async function recoverBridge({ bin } = {}) {
 export async function bridgeHealth({ bin } = {}) {
   const d = await runOpencli(['doctor'], { timeout: 15000, bin });
   const out = String(d.stdout || '') + String(d.stderr || '');
-  if (d.code === 0 && /\[OK\] Extension: connected/i.test(out)) return { ok: true };
-  if (/\[MISSING\] Extension: not connected/i.test(out) || /not connected/i.test(out)) {
-    return { ok: false, detail: '扩展未连接到 opencli daemon' };
+  const info = parseDoctor(out);
+  if (d.code === 0 && info.ok) return { ok: true, format: info.format };
+  if (d.code === -1 && /OPENCLI_UNSAFE_CMD|OPencli|ENOENT/i.test(out)) {
+    return { ok: false, code: 'OPENCLI_UNUSABLE', detail: out.trim().slice(0, 240) };
   }
-  return { ok: false, detail: out.trim().slice(0, 200) || '无法确认扩展连接状态' };
+  return { ok: false, detail: info.detail || out.trim().slice(0, 200) || '无法确认扩展连接状态' };
 }
 
 /** 手动触发一次自愈（供「重新连接浏览器」按钮用），绕过冷却窗口。 */

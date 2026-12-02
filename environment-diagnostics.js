@@ -5,7 +5,8 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { diagnosePythonEnvironmentAsync } from './python-environment.js';
 import { resolveOpencliBin, resolveOpencliRoot } from './opencli-discovery.js';
-import { findTycpv, createCliAuth } from './cli-auth.js';
+import { findTycpv, createCliAuth, assertSafeTycpv } from './cli-auth.js';
+import { toolStatus, DATA_TOOLS_REV } from './data-tools.js';
 
 const SCANNER_MODULES = ['docx', 'openpyxl', 'xlrd', 'fitz'];
 
@@ -92,14 +93,25 @@ export async function diagnoseEnvironment(options = {}) {
   const tycpvBin = findTycpv();
   let tycpvStatus = null;
   if (tycpvBin) { try { tycpvStatus = createCliAuth().status(); } catch { tycpvStatus = null; } }
+  // 找到文件不等于能执行：Windows 上 tycpv 只有 .cmd 转发脚本，
+  // 早先的安全门会直接拒绝，自检却显示「就绪」，用户点导出才发现失败。这里把可执行性一起测。
+  let tycpvRunnable = false;
+  let tycpvRunError = null;
+  if (tycpvBin) {
+    try { assertSafeTycpv(tycpvBin); tycpvRunnable = true; }
+    catch (e) { tycpvRunError = String((e && e.message) || e); }
+  }
   result.tycpv = {
-    ok: !!tycpvBin,
+    ok: !!tycpvBin && tycpvRunnable,
     authenticated: !!(tycpvStatus && tycpvStatus.authenticated),
     binPath: tycpvBin || null,
-    reason: tycpvBin ? (tycpvStatus && tycpvStatus.reason) || null : '未找到 tycpv',
-    guidance: tycpvBin
-      ? (tycpvStatus && tycpvStatus.authenticated ? null : 'tycpv 未完成授权：在工作台「天源对接」页点「授权 CLI」，或在终端运行 tycpv login。')
-      : '天源 CLI 导出需要 tycpv：单独安装并登录，或设置环境变量 TYCPV_BIN 指向 tycpv（Windows 为 tycpv.cmd）。',
+    runnable: tycpvRunnable,
+    reason: tycpvBin ? (tycpvRunError || (tycpvStatus && tycpvStatus.reason) || null) : '未找到 tycpv',
+    guidance: !tycpvBin
+      ? '天源 CLI 导出需要 tycpv：单独安装并登录，或设置环境变量 TYCPV_BIN 指向 tycpv（Windows 为 tycpv.cmd）。'
+      : (!tycpvRunnable
+        ? tycpvRunError
+        : (tycpvStatus && tycpvStatus.authenticated ? null : 'tycpv 未完成授权：在工作台「天源对接」页点「授权 CLI」，或在终端运行 tycpv login。')),
   };
 
   // 4. 扫描依赖（docx/openpyxl/xlrd/fitz）
@@ -125,6 +137,49 @@ export async function diagnoseEnvironment(options = {}) {
     missing: ['Python+openpyxl', 'OpenCLI', 'tycpv', '扫描依赖'].filter((_, i) => !(items[i] && items[i].ok)),
     done: ['Python+openpyxl', 'OpenCLI', 'tycpv', '扫描依赖'].filter((_, i) => items[i] && items[i].ok),
   };
+
+  // 5. 数据工具（评估工具箱脚本 / 行政区数据 / 地图凭据 / 未实现的数据源）
+  // 这一项只读探测：不启动业务子进程、不联网，因此可以放进同一个自检里。
+  try {
+    const t = toolStatus();
+    // 脚本在 ≠ 能跑：浙江土地抓取要 requests，Word 表格要 lxml/docx，PDF 解析要 fitz。
+    // 新用户常常是「脚本随包齐全，但 venv 里少 requests」，所以要真 import 一遍。
+    const TOOL_MODULES = ['openpyxl', 'docx', 'lxml', 'requests', 'fitz'];
+    let toolModules = null;
+    if (t.python) {
+      const probe = await probeModulesAsync(t.python, TOOL_MODULES, { signal });
+      toolModules = probe.modules && Object.keys(probe.modules).length ? probe.modules : null;
+    }
+    const missingMods = toolModules ? TOOL_MODULES.filter((m) => !toolModules[m]) : TOOL_MODULES.slice();
+    const modOk = !!toolModules && missingMods.length === 0;
+    result.tools = {
+      ok: t.summary.ok && modOk,
+      rev: DATA_TOOLS_REV,
+      toolboxSource: t.toolboxSource,
+      toolboxRoot: t.toolboxRoot,
+      python: t.python,
+      pythonModules: toolModules || {},
+      pythonMissing: missingMods,
+      items: t.tools,
+      summary: t.summary,
+      // 一键修复能处理的部分：脚本随包在，缺的是 Python 包；其余靠重装插件或用户自己填凭据。
+      guidance: !t.summary.ok
+        ? '有 ' + t.summary.missing.length + ' 项脚本缺失：' + t.summary.missing.join('、')
+          + '。随包脚本缺失通常意味着插件文件不完整，重装/升级插件即可恢复。'
+        : (!modOk
+          ? '数据工具脚本齐全，但当前 Python（' + t.python + '）缺少：'
+            + missingMods.map((m) => ({ openpyxl: 'openpyxl', docx: 'python-docx', lxml: 'lxml', requests: 'requests', fitz: 'PyMuPDF' }[m])).join('、')
+            + '。点「一键修复运行环境」会自动装到隔离环境里。'
+          : null),
+    };
+    const toolsLabel = '数据工具脚本';
+    if (t.summary.ok && modOk) result.summary.done.push(toolsLabel);
+    else result.summary.missing.push(toolsLabel);
+  } catch (e) {
+    result.tools = { ok: false, items: [], error: String((e && e.message) || e), guidance: '数据工具自检本身出错：' + String((e && e.message) || e) };
+    result.summary.missing.push('数据工具脚本');
+  }
+  result.summary.toolsOk = !!(result.tools && result.tools.ok);
 
   return result;
 }

@@ -41,6 +41,12 @@ function fail(error, extra, status) {
 }
 
 // ---------- 评估工具箱安装位置（数据工具的实现来源） ----------
+// 随包内置副本：插件自带 resources/toolbox/skills 与 resources/toolbox/extension/src/data。
+// 它只覆盖「脚本类」数据工具（浙江土地市场网、表格格式、折旧摊销、链接还原、安居客脚本本身），
+// 目的是让没装外部评估工具箱的新用户也能直接用这些功能，不必再去下载一个几百 MB 的安装包。
+// 外部工具箱仍优先：用户在 AppraisalToolbox 里改过的脚本/配置不会被随包副本盖掉。
+const BUNDLED_TOOLBOX = join(dirname(fileURLToPath(import.meta.url)), 'resources', 'toolbox');
+
 function toolboxRoot() {
   const candidates = [
     process.env.DSH_DT_TOOLBOX,
@@ -49,21 +55,51 @@ function toolboxRoot() {
     join(homedir(), 'AppData', 'Local', 'AppraisalToolbox'),
     '/Applications/AppraisalToolbox.app/Contents/Resources',
     join(homedir(), 'Library', 'Application Support', 'AppraisalToolbox'),
+    BUNDLED_TOOLBOX,
   ].filter(Boolean);
   return candidates.find(p => existsSync(join(p, 'skills'))) || '';
 }
 
+// 区分「用户自装的工具箱」与「随包副本」，供自检与错误文案使用：
+// 随包副本缺某个脚本时（例如 58 同城从未随包发布），提示要指向真实原因，别让用户去装工具箱白费功夫。
+function toolboxSource() {
+  const root = toolboxRoot();
+  if (!root) return 'none';
+  return resolve(root) === resolve(BUNDLED_TOOLBOX) ? 'bundled' : 'installed';
+}
+
+// 批量工具脚本的搜索树：外部工具箱优先，其后是随包副本，最后兼容旧的 resources/print-format-skills。
+function scriptTrees() {
+  const root = toolboxRoot();
+  const installed = root && resolve(root) !== resolve(BUNDLED_TOOLBOX) ? join(root, 'skills') : '';
+  return [
+    installed,
+    join(BUNDLED_TOOLBOX, 'skills'),
+    join(dirname(fileURLToPath(import.meta.url)), 'resources', 'print-format-skills'),
+  ].filter(Boolean);
+}
+
+// 选哪个解释器跑工具箱脚本。
+// 顺序：显式指定 → 外部工具箱自带的 portable runtime → 工作台隔离 venv → DSH 运行时 python → PATH。
+// 注意必须逐个 existsSync：Windows 上 PATH 里的 python / python3 往往是 Microsoft Store 的
+// 占位 stub（跑起来只弹应用商店、退出码 9009），直接交给 PATH 解析会得到「看起来存在但跑不了」。
 function pythonBin() {
   const root = toolboxRoot();
-  const exe = process.platform === 'win32'
+  const home = homedir();
+  const win = process.platform === 'win32';
+  const exe = win
     ? join(root, 'runtime', 'python-portable', 'python.exe')
     : join(root, 'runtime', 'python-portable', 'bin', 'python3');
-  const candidates = [process.env.DSH_DT_PYTHON, root && exe, 'python3', 'python'].filter(Boolean);
+  const venv = join(home, '.dsh', 'workbench-venv', win ? 'Scripts' : 'bin', win ? 'python.exe' : 'python3');
+  const dshHome = process.env.DSH_HOME || join(home, '.dsh');
+  const runtime = join(dshHome, 'dsh-runtimes', 'dsh-primary-runtime', 'dependencies', 'python');
+  const dshPy = win ? join(runtime, 'python.exe') : join(runtime, 'bin', 'python3');
+  const candidates = [process.env.DSH_DT_PYTHON, venv, root && exe, dshPy, win ? 'python.exe' : 'python3', 'python'].filter(Boolean);
   for (const c of candidates) {
     if (!isAbsolute(c)) return c;               // 交给 PATH 解析
     if (existsSync(c)) return c;
   }
-  return 'python3';
+  return win ? 'python.exe' : 'python3';
 }
 
 // 地图配置与工具箱同址：读者（python 脚本）靠 TIANYUAN_MAP_CONFIG_PATH 找它
@@ -319,6 +355,9 @@ function loadRegionCatalog() {
   const candidates = [
     root && join(root, 'extension', 'src', 'data', 'china-regions.js'),
     root && join(root, 'extension', 'data', 'china-regions.js'),
+    // 随包副本：root 已经指向随包目录时上面两项就命中了；这里兜住「外部工具箱存在但没装行政区数据」的情况。
+    join(BUNDLED_TOOLBOX, 'extension', 'src', 'data', 'china-regions.js'),
+    join(BUNDLED_TOOLBOX, 'extension', 'data', 'china-regions.js'),
   ].filter(Boolean);
   for (const file of candidates) {
     try {
@@ -429,13 +468,27 @@ function landRequestFromBody(body) {
   return request;
 }
 
+// 在搜索树里找某个 skills 下的脚本；返回绝对路径或空串。
+function findSkillScript(...parts) {
+  for (const tree of scriptTrees()) {
+    const p = join(tree, ...parts);
+    if (existsSync(p)) return p;
+  }
+  return '';
+}
+
 function landRun(body) {
   const running = tasks.get(LAND_KEY);
   if (running && running.status === 'running') return { ok: false, error: '已有土地抓取任务在运行中' };
-  const root = toolboxRoot();
-  if (!root) return { ok: false, error: '未找到评估工具箱安装目录（%LOCALAPPDATA%\\AppraisalToolbox），浙江土地市场网抓取不可用' };
-  const script = join(root, 'skills', 'zj-land-publicity', 'land_publicity_runner.py');
-  if (!existsSync(script)) return { ok: false, error: '缺少抓取脚本：' + script };
+  const script = findSkillScript('zj-land-publicity', 'land_publicity_runner.py');
+  if (!script) {
+    return {
+      ok: false,
+      code: 'DT_SCRIPT_MISSING',
+      error: '缺少浙江土地市场网抓取脚本 zj-land-publicity/land_publicity_runner.py（随包副本里也没有）',
+      hint: '重装或升级「个人工作台」插件可恢复随包脚本；也可以设置 DSH_DT_TOOLBOX 指向含 skills/ 的评估工具箱目录。',
+    };
+  }
 
   let request;
   try { request = landRequestFromBody(body); }
@@ -561,10 +614,17 @@ function wb58RequestFromBody(body) {
 function wb58Run(body) {
   const running = tasks.get(WB58_KEY);
   if (running && running.status === 'running') return { ok: false, error: '已有58同城采集任务在运行中' };
-  const root = toolboxRoot();
-  if (!root) return { ok: false, error: '未找到评估工具箱安装目录，58同城采集不可用' };
-  const script = join(root, 'skills', '58-crawler', 'wb58_runner.py');
-  if (!existsSync(script)) return { ok: false, error: '缺少采集脚本：' + script };
+  const script = findSkillScript('58-crawler', 'wb58_runner.py');
+  if (!script) {
+    // 58 同城的采集脚本从未随任何版本的评估工具箱发布（v0.2.4/0.2.5/0.2.7 都没有），
+    // 随包副本同样没有 → 这不是用户环境问题，说清楚免得让人反复折腾。
+    return {
+      ok: false,
+      code: 'DT_SCRIPT_NOT_SHIPPED',
+      error: '58同城采集脚本 wb58_runner.py 尚未随插件或评估工具箱发布，当前无法使用',
+      hint: '该功能需要上游提供 58-crawler/wb58_runner.py 才能启用。其余数据工具（浙江土地市场网、表格与底稿工具、折旧摊销）不受影响。',
+    };
+  }
 
   let request;
   try { request = wb58RequestFromBody(body); }
@@ -667,12 +727,17 @@ function batchRun(toolId, body) {
   const running = tasks.get(toolId);
   if (running && running.status === 'running') return { ok: false, error: '该工具已有任务在运行' };
 
-  const root = toolboxRoot();
-  const bundled = join(dirname(fileURLToPath(import.meta.url)), 'resources', 'print-format-skills');
-  const trees = [root && join(root, 'skills'), bundled].filter(Boolean);
+  const trees = scriptTrees();
   const usable = trees.find(tree => existsSync(join(tree, ...spec.script)) &&
     (toolId !== 'declaration-print-format' || existsSync(join(tree, ...BATCH_TOOLS['detail-print-format'].script))));
-  if (!usable) return { ok: false, error: '缺少该批量工具及其依赖脚本：' + spec.script.join('/') };
+  if (!usable) {
+    return {
+      ok: false,
+      error: '缺少该批量工具及其依赖脚本：' + spec.script.join('/'),
+      code: 'DT_SCRIPT_MISSING',
+      hint: '这个脚本不随插件发布，随包副本和外部工具箱里都没有。装外部评估工具箱（%LOCALAPPDATA%\\AppraisalToolbox）后重试，或设置 DSH_DT_TOOLBOX 指向含 skills/ 的目录。',
+    };
+  }
   const script = join(usable, ...spec.script);
 
   const b = body && typeof body === 'object' ? body : {};
@@ -791,15 +856,21 @@ function batchRun(toolId, body) {
 const DEP_KEY = 'dep';
 
 function depScript() {
-  const root = toolboxRoot();
-  return root ? join(root, 'skills', 'depreciation-capex-forecast', 'scripts', 'workflow.py') : '';
+  return findSkillScript('depreciation-capex-forecast', 'scripts', 'workflow.py');
 }
 
 function depRun(kind, body) {
   const running = tasks.get(DEP_KEY);
   if (running && running.status === 'running') return { ok: false, error: '已有折旧任务在运行' };
   const script = depScript();
-  if (!script || !existsSync(script)) return { ok: false, error: '缺少折旧摊销预测脚本（需要评估工具箱）' };
+  if (!script || !existsSync(script)) {
+    return {
+      ok: false,
+      code: 'DT_SCRIPT_MISSING',
+      error: '缺少折旧摊销预测脚本 depreciation-capex-forecast/scripts/workflow.py（随包副本里也没有）',
+      hint: '重装或升级「个人工作台」插件可恢复随包脚本。',
+    };
+  }
   const b = body && typeof body === 'object' ? body : {};
   const map = {
     prepare: ['prepare'],
@@ -937,7 +1008,7 @@ export function dataToolsRoutes(PREFIX) {
       path: base + '/regions', methods: ['GET', 'HEAD'], fetch: async () => {
         try {
           const catalog = loadRegionCatalog();
-          if (!catalog.length) return json({ ok: false, catalog: [], error: '未找到全国行政区目录（需要评估工具箱的 china-regions 数据）' });
+          if (!catalog.length) return json({ ok: false, catalog: [], error: '未找到全国行政区目录（随包副本与外部评估工具箱里都没有 china-regions 数据）', code: 'DT_REGION_DATA_MISSING' });
           return json({ ok: true, rev: DT_REV, catalog });
         } catch (e) { return fail(String((e && e.message) || e)); }
       },
@@ -1267,3 +1338,89 @@ export function dataToolsRoutes(PREFIX) {
 }
 
 export const DATA_TOOLS_REV = DT_REV;
+
+// ---------- 数据工具可用性汇总（供设置页「运行环境自检」使用） ----------
+// 只读探测：不发网络请求、不启动子进程、不写文件。
+// 目的是让新用户一眼看到「哪个工具能用 / 缺什么 / 怎么补」，而不是点到面板里才撞错误码。
+const TOOL_CATALOG = [
+  { id: 'land', name: '浙江土地市场网', needs: 'zj-land-publicity 抓取脚本 + Python requests' },
+  { id: 'wb58', name: '58同城采集', needs: '58-crawler/wb58_runner.py' },
+  { id: 'auction', name: '阿里司法拍卖', needs: '插件侧实现（当前未实现）' },
+  { id: 'lease', name: '阿里资产租赁', needs: '插件侧实现（当前未实现）' },
+  { id: 'anjuke', name: '安居客数据', needs: '插件侧实现（当前未实现）' },
+  { id: 'regions', name: '全国行政区目录', needs: 'china-regions 数据' },
+  { id: 'map', name: '地图基础配置', needs: '高德 / 百度 自己的 API 凭据' },
+  { id: 'table-format', name: 'Word 表格格式', needs: 'table-format 脚本 + python-docx' },
+  { id: 'detail-print-format', name: '明细表打印格式', needs: 'appraisal-detail-print-format 脚本' },
+  { id: 'declaration-print-format', name: '申报表打印格式', needs: 'declaration 脚本 + 明细表脚本' },
+  { id: 'link-restore', name: '资产链接还原', needs: 'asset-link-restore 脚本' },
+  { id: 'dep', name: '折旧摊销预测', needs: 'depreciation-capex-forecast 脚本' },
+];
+
+// 这些数据源是插件侧根本没实现，不是缺依赖——如实标出来，别让用户去装东西白费功夫。
+const NOT_IMPLEMENTED = new Set(['auction', 'lease', 'anjuke']);
+
+export function toolStatus() {
+  const source = toolboxSource();
+  const tools = TOOL_CATALOG.map((t) => {
+    const row = { id: t.id, name: t.name, needs: t.needs, ok: false, state: 'missing', detail: null, fixable: false };
+    if (NOT_IMPLEMENTED.has(t.id)) {
+      row.state = 'unavailable';
+      row.detail = '当前插件版本没有实现这个数据源，装什么依赖都不会变可用。';
+      return row;
+    }
+    if (t.id === 'regions') {
+      const n = loadRegionCatalog().length;
+      row.ok = n > 0;
+      row.state = row.ok ? 'ready' : 'missing';
+      row.detail = row.ok ? ('共 ' + n + ' 个省级行政区') : '找不到 china-regions 数据文件';
+      return row;
+    }
+    if (t.id === 'map') {
+      let configured = false;
+      try { configured = !!mapConfigSummary({}).configured; } catch { configured = false; }
+      row.ok = configured;
+      row.state = configured ? 'ready' : 'needs-credential';
+      row.detail = configured ? '已配置地图凭据' : '需要在「地图基础配置」里填自己的高德/百度凭据（属于账号凭据，插件不会代填）';
+      return row;
+    }
+    if (t.id === 'wb58') {
+      const script = findSkillScript('58-crawler', 'wb58_runner.py');
+      row.ok = !!script;
+      row.state = row.ok ? 'ready' : 'not-shipped';
+      row.detail = row.ok ? script : 'wb58_runner.py 从未随插件或评估工具箱发布，装任何东西都补不上';
+      return row;
+    }
+    // 脚本类：直接看搜索树里有没有脚本
+    const spec = BATCH_TOOLS[t.id];
+    const script = spec
+      ? (findSkillScript(...spec.script) && (t.id !== 'declaration-print-format'
+        || findSkillScript(...BATCH_TOOLS['detail-print-format'].script)) ? findSkillScript(...spec.script) : '')
+      : t.id === 'dep'
+        ? depScript()
+        : findSkillScript('zj-land-publicity', 'land_publicity_runner.py');
+    row.ok = !!script;
+    row.state = row.ok ? 'ready' : 'missing';
+    row.detail = row.ok ? script : ('缺少脚本 ' + (spec ? spec.script.join('/') : t.needs));
+    return row;
+  });
+
+  const tools_ok = tools.filter((t) => t.ok).length;
+  const blocked = tools.filter((t) => t.state === 'missing');
+  return {
+    toolboxSource: source,             // 'bundled' | 'installed' | 'none'
+    toolboxRoot: toolboxRoot() || null,
+    python: pythonBin(),
+    tools,
+    summary: {
+      // 只有「本该有脚本却没找到」才算不 ok；未实现 / 需自带凭据 属于信息项，不算故障。
+      ok: blocked.length === 0,
+      ready: tools_ok,
+      total: tools.length,
+      // 「装点东西就能修好」的缺失项：随包脚本缺失属于安装损坏，提示重装插件即可
+      missing: blocked.map((t) => t.name),
+      unavailable: tools.filter((t) => t.state === 'unavailable').map((t) => t.name),
+      needsCredential: tools.filter((t) => t.state === 'needs-credential').map((t) => t.name),
+    },
+  };
+}

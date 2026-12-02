@@ -18,7 +18,7 @@ import * as tySession from './tianyuan-session.js';
 // ego 独立窗口引擎（原 report-ego.js）已于 2026-11-23 完整移除。
 import * as rb from './report-browser.js';
 import { uploadCerts as uploadVehicleCerts, readCerts as readVehicleCerts } from './vehicle-upload.js';
-import { createCliAuth, findTycpv, assertSafeTycpv } from './cli-auth.js';
+import { createCliAuth, findTycpv, assertSafeTycpv, resolveNodeShim } from './cli-auth.js';
 import { runManualWorkflow } from './export-workflow.js';
 import { resolvePrintScripts } from './print-scripts.js';
 import { diagnosePythonEnvironmentAsync } from './python-environment.js';
@@ -459,8 +459,10 @@ const PYTHON_CANDIDATES = [
 ].filter(Boolean);
 const MINERU_CMD = process.env.DSH_WORKBENCH_MINERU || join(homedir(), 'AppData', 'Roaming', 'npm', 'mineru-open-api.cmd');
 
-function runCli(exe, args, timeoutMs, extraEnv, onSpawn) {
-  return new Promise((resolve, reject) => {
+// Windows 批处理转发脚本
+const isBatchLike = (p) => /\.(cmd|bat)$/i.test(String(p || ''));
+
+function runCli(exe, args, timeoutMs, extraEnv, onSpawn) {  return new Promise((resolve, reject) => {
     const env = { ...process.env };
     delete env.MINERU_TOKEN;
     // Windows 上 python 的 stdout 默认是 cp936，Node 按 utf8 读会把中文读成乱码；
@@ -468,9 +470,15 @@ function runCli(exe, args, timeoutMs, extraEnv, onSpawn) {
     env.PYTHONIOENCODING = 'utf-8';
     env.PYTHONUTF8 = '1';                  // 本机注入过期的 MINERU_TOKEN，会盖掉 config.yaml 里的有效 token
     if (extraEnv) Object.assign(env, extraEnv);
-    const isBatch = /\.(cmd|bat)$/i.test(exe);
-    const cmd = isBatch ? (process.env.ComSpec || 'cmd.exe') : exe;
-    const argv = isBatch ? ['/c', exe, ...args] : args;
+    // .cmd/.bat 优先拆成「node.exe + JS 入口」直跑，只有拆不出来时才退回 ComSpec。
+    // 经 cmd.exe 转发会把参数重新解析一遍（注入面），而且 tycpv 的安装目录里
+    // 只有 node.exe + app\src\cli\index.js + tycpv.cmd，没有原生入口，
+    // 所以「拒绝 .cmd」等于这个功能完全不可用。拆开跑既避免了 shell，也保住了功能。
+    let cmd = exe;
+    let argv = args;
+    const shim = isBatchLike(exe) ? resolveNodeShim(exe) : null;
+    if (shim) { cmd = shim.exe; argv = [...shim.args, ...args]; }
+    else if (isBatchLike(exe)) { cmd = process.env.ComSpec || 'cmd.exe'; argv = ['/c', exe, ...args]; }
     let child;
     try { child = spawn(cmd, argv, { env, windowsHide: true }); } catch (e) { reject(e); return; }
     if (typeof onSpawn === 'function') { try { onSpawn(child); } catch (_) {} }
