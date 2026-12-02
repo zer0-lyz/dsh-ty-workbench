@@ -1656,11 +1656,12 @@ if __name__ == "__main__":
         raise SystemExit(2)
 
     if output_path is None:
-        import platform
-        if platform.system() == 'Darwin':
-            output_path = f"/Volumes/A区/下载/{district_name}工业用地成交公示_{start_year}以来.xlsx"
-        else:
-            output_path = rf"C:\Users\Administrator\Desktop\{district_name}工业用地成交公示_{start_year}以来.xlsx"
+        # 未指定输出路径时落到当前用户桌面（没有桌面目录则落到用户主目录），
+        # 不要写死某个账号的绝对路径。
+        _home = Path.home()
+        _desktop = _home / 'Desktop'
+        _base = _desktop if _desktop.is_dir() else _home
+        output_path = str(_base / f"{district_name}工业用地成交公示_{start_year}以来.xlsx")
 
     print(f"开始抓取 - {district_name}市 {start_year}年以来成交公示")
     print(f"坐标导出: {'开启' if include_coords else '关闭'}")
