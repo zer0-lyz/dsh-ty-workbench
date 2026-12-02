@@ -70,14 +70,18 @@ async function loadProfileModule() {
  *    **绝不静默退回默认浏览器**（避免写到另一个账号的浏览器上下文）。
  *  - 空值 → 返回 {}，由 connect 内部用 defaultContextId（preferred）仲裁（自动选择）。
  */
-async function profileConnectParams(profile) {
+export async function profileConnectParams(profile, deps = {}) {
   const p = profile == null ? '' : String(profile).trim();
   if (!p) return {}; // 未指定 → 自动选择
-  const loaded = await loadProfileModule();
+  const loadModule = deps.loadProfileModule || loadProfileModule;
+  const loaded = await loadModule();
   if (!loaded.mod) {
     throw new Error('已指定浏览器标识「' + p + '」，但' + (loaded.error || 'opencli 无法提供 profile 解析') + '，无法确认目标浏览器，已停止（不会改用默认浏览器）。请升级 opencli 或清空浏览器标识以使用自动选择。');
   }
   const mod = loaded.mod;
+  if (!mod || typeof mod.resolveProfileSelection !== 'function') {
+    throw new Error('已指定浏览器标识「' + p + '」，但 opencli 的 profile 模块不兼容（缺少 resolveProfileSelection），无法确认目标浏览器，已停止（不会改用默认浏览器）。请升级 opencli 或清空浏览器标识以使用自动选择。');
+  }
   const selection = mod.resolveProfileSelection(p);
   if (!selection || !selection.contextId || selection.source !== 'explicit') {
     throw new Error('无法解析浏览器标识「' + p + '」（opencli 未返回明确目标），已停止（不会改用默认浏览器）。请检查该标识是否存在。');
