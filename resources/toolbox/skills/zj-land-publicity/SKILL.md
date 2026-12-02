@@ -131,7 +131,7 @@ description: "抓取浙江省自然资源网上交易系统（zjzrzyjy.com）土
 
 ### 步骤 1：启用坐标抓取
 ```bash
-python scrape_zj_land.py 绍兴 2025 "/Volumes/A区/下载/绍兴数据.xlsx" --coords --map
+python scrape_zj_land.py 绍兴 2025 "/path/to/绍兴数据.xlsx" --coords --map
 ```
 
 ### 步骤 2：脚本行为
@@ -183,13 +183,13 @@ python3 scrape_zj_land.py
 python3 scrape_zj_land.py 绍兴 2025
 
 # 指定输出路径
-python3 scrape_zj_land.py 绍兴 2025 "/Volumes/A区/下载/绍兴数据.xlsx"
+python3 scrape_zj_land.py 绍兴 2025 "/path/to/绍兴数据.xlsx"
 
 # 开启坐标导出并生成地图
-python3 scrape_zj_land.py 绍兴 2025 "/Volumes/A区/下载/绍兴数据.xlsx" --coords --map
+python3 scrape_zj_land.py 绍兴 2025 "/path/to/绍兴数据.xlsx" --coords --map
 
 # 按 districtName 精确匹配
-python3 scrape_zj_land.py 某区 2023 "/Volumes/A区/下载/某区数据.xlsx" --coords --map --district-exact
+python3 scrape_zj_land.py 某区 2023 "/path/to/某区数据.xlsx" --coords --map --district-exact
 ```
 
 参数：
