@@ -96,7 +96,7 @@ export function opencliInvocation(bin, args, options = {}) {
     for (const m of shim.matchAll(re)) targets.push(m[1]);
     if (!targets.length) throw unsafe();
     // 所有分支必须指向同一个文件（shim 里通常 node.exe 分支和 node 分支各出现一次）
-    const normalized = targets.map(t => resolve(shimDir, t.replace(/^%~dp0[\\/]|^%dp0%[\\/]/i, '').replace(/\//g, sep)));
+    const normalized = targets.map(t => resolve(shimDir, t.replace(/^%~dp0[\\/]|^%dp0%[\\/]/i, '').replace(/[\\/]/g, sep)));
     const uniq = [...new Set(normalized.map(p => p.toLowerCase()))];
     if (uniq.length !== 1) throw unsafe();
 
@@ -122,12 +122,12 @@ export function opencliInvocation(bin, args, options = {}) {
     const rel = relative(pkgRoot, file);
     if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) throw unsafe();
     const declared = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.opencli;
-    if (typeof declared === 'string' && !isAbsolute(declared) && !win32.isAbsolute(declared)) {
-      try {
-        const want = realpathSync(resolve(pkgRoot, declared.replace(/\\/g, sep)));
-        if (want !== file) throw unsafe();
-      } catch { throw unsafe(); }
-    }
+    if (typeof declared !== 'string') throw unsafe();
+    if (isAbsolute(declared) || win32.isAbsolute(declared)) throw unsafe();
+    try {
+      const want = realpathSync(resolve(pkgRoot, declared.replace(/[\\/]/g, sep)));
+      if (want !== file) throw unsafe();
+    } catch { throw unsafe(); }
     return { exe: process.execPath, args: [file, ...args] };
   } catch { throw unsafe(); }
 }
