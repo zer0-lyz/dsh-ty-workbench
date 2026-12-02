@@ -20,6 +20,8 @@ venv/
 *.xlsm
 *.docx
 !test-fixtures/*.xlsx
+# 随包工具箱的模板是脚本依赖，不能忽略
+!resources/toolbox/**/*.xlsx
 
 # DSH 本机标记
 workbench-host-applied.json

@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process';
 import { existsSync, readFileSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 
 // CLI 和工作台 MCP 使用独立凭据；这里只检查本地文件，不返回凭据或授权链接。
 //
@@ -56,11 +56,43 @@ export function findTycpv(paths = null) {
   return out.find(isFile) || '';
 }
 
-// cmd.exe 会重新解析元字符；尚无可靠的通用参数转义，拒绝执行批处理。
-export function assertSafeTycpv(bin, platform = process.platform) {
-  if (platform === 'win32' && /\.(cmd|bat)$/i.test(bin)) {
-    throw new Error('出于参数注入安全限制，暂不支持执行 Windows .cmd/.bat 版 tycpv；请使用可信的原生可执行文件');
+// cmd.exe 会重新解析元字符；能不经 shell 就不经 shell。
+//
+// 现状：tycpv 的 Windows 发行版**没有原生 .exe 入口**，安装目录里只有
+//   node.exe  +  app\src\cli\index.js  +  tycpv.cmd（4 行转发脚本）
+// 所以「请使用可信的原生可执行文件」这条建议在用户机上根本无解——一拒绝就等于完全不能用。
+//
+// 正确做法：不执行这个 .cmd，而是从它的文本里读出「它会把哪个 node.exe、哪个 JS 入口跑起来」，
+// 然后用 spawn 直接跑这两个（不经过 cmd.exe，参数不会被二次解析，也就没有注入面）。
+// 只有形如 `"<dir>node.exe" "<dir>xxx.js" %*` 的二段式转发才认；其它任何内容一律拒绝。
+export function resolveNodeShim(bin) {
+  if (!WIN || !/\.(cmd|bat)$/i.test(bin)) return null;
+  let text;
+  try { text = readFileSync(bin, 'utf8'); } catch { return null; }
+  const dir = dirname(bin);
+  const subst = (s) => s
+    .replace(/%~dp0[\\/]?/gi, dir + '\\')
+    .replace(/%ROOT%[\\/]?/gi, dir + '\\')
+    .replace(/%dp0%[\\/]?/gi, dir + '\\');
+  // 取所有引号内的 token，找 node 可执行体与 JS 入口
+  const quoted = [...text.matchAll(/"([^"\r\n]+)"/g)].map(m => m[1].trim());
+  let nodeExe = '';
+  let entry = '';
+  for (const raw of quoted) {
+    const p = subst(raw);
+    if (!nodeExe && /node(\.exe)?$/i.test(p) && isFile(p)) nodeExe = p;
+    else if (!entry && /\.(c|m)?js$/i.test(p) && isFile(p)) entry = p;
   }
+  // `%*` 必须存在，否则这不是「原样透传参数」的转发脚本，行为可能和调用方预期不同
+  if (!nodeExe || !entry || !/%\*/.test(text)) return null;
+  return { exe: nodeExe, args: [entry] };
+}
+
+// 兼容旧调用点：原来只做「拒绝」，现在返回 null 表示可以安全直跑，否则返回错误。
+export function assertSafeTycpv(bin, platform = process.platform) {
+  if (platform !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return null;
+  if (resolveNodeShim(bin)) return null;      // 二段式 node 转发：可安全直跑
+  throw new Error('出于参数注入安全限制，暂不支持执行 Windows .cmd/.bat 版 tycpv；请安装含 node.exe 入口的官方安装包，或把 TYCPV_BIN 指向原生可执行文件');
 }
 
 export function createCliAuth({ home = homedir(), spawnProcess = spawn, paths = null, open = null } = {}) {

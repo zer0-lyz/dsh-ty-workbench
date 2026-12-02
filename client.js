@@ -127,6 +127,8 @@ window.__ModuleLoader__.load({
         settings: { notify: true, notifySound: false, activeTab: 'overview',
           ui: { tab: 'work', subs: {}, openProjectId: '' },
           exportPrefs: { mode: 'auto', restoreFormulas: true, applyFormat: true, outputDir: '' },
+          // 报错 → DeepSeek：默认开。按钮挂在报错条上，点一下就把现场交给模型。
+          autoFix: { enabled: true, includeWarn: false },
         },
       };
     }
@@ -188,6 +190,8 @@ window.__ModuleLoader__.load({
           },
           exportPrefs: { mode: 'auto', restoreFormulas: true, applyFormat: true, outputDir: '',
             ...((src.settings && src.settings.exportPrefs) || {}) },
+          // 老数据里没有 autoFix，补默认值；用户改过的字段保留。
+          autoFix: { enabled: true, includeWarn: false, ...((src.settings && src.settings.autoFix) || {}) },
         },
       };
     }
@@ -528,6 +532,14 @@ window.__ModuleLoader__.load({
       ".wb-alert .t{font-size:12px;font-weight:600;flex:1}",
       ".wb-alert .b{font-size:11px;color:var(--dsw-alias-label-secondary,#666);margin-top:2px;line-height:1.5}",
       ".wb-alert .ts{font-size:10px;color:var(--dsw-alias-label-secondary,#999);white-space:nowrap}",
+      // 报错条右侧的「交给 DeepSeek 修复」：小、低对比，不抢报错本身的注意力。
+      ".wb-alert-fix{margin-left:auto;flex:0 0 auto;display:flex;align-items:center;gap:8px}",
+      ".wb-fix-btn{font-size:11px;padding:3px 8px;border-radius:6px;border:1px solid currentColor;background:transparent;color:inherit;opacity:.75;cursor:pointer;white-space:nowrap}",
+      ".wb-fix-btn:hover:not(:disabled){opacity:1}",
+      ".wb-fix-btn:disabled{opacity:.5;cursor:default}",
+      ".wb-fix-state{display:inline-flex;align-items:center;gap:6px;font-size:11px}",
+      ".wb-fix-state .ok{color:var(--wb-ok,#2e7d32)}",
+      ".wb-fix-state .bad{color:var(--wb-danger,#c0392b)}",
       ".wb-modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;z-index:9999;padding:20px}",
       "body[data-ds-dark-theme] .wb-modal-mask{background:rgba(0,0,0,.6)}",
       ".wb-modal{width:min(620px,100%);max-height:88vh;overflow:auto;background:var(--dsw-alias-bg-layer-1,#fff);color:var(--dsw-alias-label-primary,#222);border-radius:12px;padding:20px;box-shadow:0 12px 40px rgba(0,0,0,.18)}",
@@ -755,7 +767,7 @@ window.__ModuleLoader__.load({
             planToday.length ? planToday.map(p => h('div', { key: p.id, className: 'wb-alert' },
               h('div', { style: { flex: 1 } }, h('div', { className: 't' }, p.title), h('div', { className: 'b' }, (EXAMS.find(e => e.id === p.examId) || {}).name + ' · ' + (p.minutes || 0) + ' 分钟'), p.done && h('span', { className: 'wb-tag' }, '已完成')))) : Empty('今天没有安排学习计划')),
           h(Section, { title: '最近提醒', actions: h(Btn, { className: 'sm', onClick: () => go('alerts') }, '提醒中心' + (unread ? ' (' + unread + ')' : '')) },
-            s.alerts.length ? s.alerts.slice(0, 5).map(a => h('div', { key: a.id, className: 'wb-alert ' + (a.level || '') },
+            s.alerts.length ? s.alerts.slice(0, 5).map(a => h('div', { key: a.id, className: 'wb-alert wb-no-fix ' + (a.level || '') },
               h('div', { style: { flex: 1 } }, h('div', { className: 't' }, a.title), h('div', { className: 'b' }, a.body)))) : Empty('暂无提醒')),
         ),
         h(Section, { title: '快捷入口' }, h('div', { className: 'wb-row' },
@@ -9518,7 +9530,7 @@ window.__ModuleLoader__.load({
     // ---------- alerts ----------
     function Alerts({ s }) {
       return h(Section, { title: '提醒中心', actions: h(Btn, { className: 'sm', onClick: () => store.set(st => ({ ...st, alerts: st.alerts.map(a => ({ ...a, read: true })) })) }, '全部标为已读') },
-        s.alerts.length ? s.alerts.map(a => h('div', { key: a.id, className: 'wb-alert ' + (a.level || '') + (a.read ? ' grey' : '') },
+        s.alerts.length ? s.alerts.map(a => h('div', { key: a.id, className: 'wb-alert wb-no-fix ' + (a.level || '') + (a.read ? ' grey' : '') },
           h('span', { className: 'wb-tag ' + (a.level === 'danger' ? 'red' : a.level === 'warn' ? 'warn' : '') }, a.read ? '已读' : '新'),
           h('div', { style: { flex: 1 } }, h('div', { className: 't' }, a.title), h('div', { className: 'b' }, a.body)),
           h('span', { className: 'ts' }, new Date(a.at).toLocaleString('zh-CN')),
@@ -9528,7 +9540,283 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- 环境自检清单：逐项给出状态与可操作引导 ----------
+    // 把「未就绪项」整理成一条自包含的修复请求，交给 DSH 的 agent 自己去动手。
+    // 插件只负责说清楚现状，不预设修法——具体装什么、改哪个路径，由模型用自己的工具判断。
+    function buildRepairPrompt(diag) {
+      const rows = [];
+      const add = (title, state, extra) => rows.push('· ' + title + '：' + state + (extra ? '（' + extra + '）' : ''));
+      const py = diag && diag.python;
+      if (py) {
+        add('Python + openpyxl', py.ok ? '已就绪' : '未就绪',
+          [py.executable ? '解释器 ' + py.executable : '', py.pythonVersion ? '版本 ' + py.pythonVersion : '', py.error || ''].filter(Boolean).join('；'));
+      }
+      const oc = diag && diag.opencli;
+      if (oc) add('OpenCLI', oc.ok ? '已就绪' : '未就绪', [oc.bin || '', oc.version ? 'v' + oc.version : '', oc.error || ''].filter(Boolean).join('；'));
+      const ty = diag && diag.tycpv;
+      if (ty) add('tycpv 天源 CLI', ty.ok ? '已就绪' : '未就绪', [ty.binPath || '', ty.authenticated ? '已授权' : '未授权', ty.error || ''].filter(Boolean).join('；'));
+      const sc = diag && diag.scanner;
+      if (sc) {
+        const mods = sc.modules || {};
+        const miss = Object.keys(mods).filter(k => !mods[k]);
+        add('扫描解析依赖', miss.length ? '缺 ' + miss.join(' / ') : '已就绪', sc.executable || '');
+      }
+      const items = diag && diag.tools && Array.isArray(diag.tools.items) ? diag.tools.items : [];
+      const bad = items.filter(t => t.state === 'missing');
+      if (bad.length) add('数据工具脚本', '缺 ' + bad.map(t => t.name).join('、'), '随包目录 ' + (diag.tools.toolboxRoot || ''));
+      const pyMiss = diag && diag.tools && Array.isArray(diag.tools.pythonMissing) ? diag.tools.pythonMissing : [];
+      if (pyMiss.length) add('数据工具 Python 依赖', '缺 ' + pyMiss.join(' / '), '同上面的解释器');
+      const missing = (diag && diag.summary && Array.isArray(diag.summary.missing)) ? diag.summary.missing : [];
+
+      let snapshot = '';
+      try { snapshot = JSON.stringify(diag, null, 2); } catch (_) { snapshot = '（快照无法序列化）'; }
+
+      return [
+        '【个人工作台 · 运行环境自动修复】',
+        '',
+        '我在「个人工作台 → 设置 → 运行环境自检」里点了「交给 DeepSeek 修复」。',
+        '请你自己动手把它修好，不要只告诉我步骤：用你手上的终端、文件读写等工具实际执行，边做边验证。',
+        '',
+        '当前未就绪项（' + (missing.length ? missing.join('、') : '自检报告没有列出的项') + '）：',
+        rows.length ? rows.join('\n') : '· 自检没有给出明细',
+        '',
+        '请按这个顺序做：',
+        '1. 先复检一遍现状，确认上面这些是不是真的还缺（别凭快照直接动手）。',
+        '2. 逐项修：Python 包用隔离环境里的解释器装（不要污染系统 Python）；OpenCLI 若缺失按 npm 全局装；',
+        '   若 pip 或 npm 因代理装不动，试 NO_PROXY=* 直连再装一次（本机代理经常挂）。',
+        '3. 每修一项就跑一次验证，确认它真的可用，而不是装完就算。',
+        '4. 修完再跑一次自检，把结果告诉我。',
+        '',
+        '几条约束：',
+        '· 只动运行环境（包、命令行工具、脚本目录），**不要碰我的登录状态、账号、凭据**。',
+        '· 不确定的改动先问我，别删我的文件。',
+        '· 如果某一项是插件本身没实现、或者上游从来没发布过对应脚本，请直接说明「这项修不了」以及原因，',
+        '  不要为了让它"变绿"去造一个假脚本。',
+        '· 需要我本人操作的部分（比如浏览器登录、地图 API Key、验证码），列成清单让我做。',
+        '',
+        '下面是刚才的自检快照，供参考：',
+        '```json',
+        snapshot,
+        '```',
+      ].join('\n');
+    }
+
+    // 报错原文 → 自包含的修复请求。和环境自检那份同一个思路：只交代现场，不预设修法。
+    // 修什么、怎么修由模型用自己的工具判断；界面只负责把「在哪报的、报的什么」说准。
+    // 源码目录不硬编、也不从 script src 猜：猜错会把模型引到不存在的路径上。
+    // 给它一个能自己验的找法（glob），比给一个可能错的绝对路径有用。
+    function buildIssuePrompt(issue) {
+      const it = issue || {};
+      const where = String(it.where || '个人工作台').trim();
+      const msg = String(it.message == null ? '' : it.message).trim() || '（界面只报了「失败」，没有更多文字）';
+      const lines = [
+        '【个人工作台 · 报错自动修复】',
+        '',
+        '我在「个人工作台 → ' + where + '」遇到了报错，点了报错条上的「交给 DeepSeek 修复」。',
+        '请你自己动手排查并修好，不要只告诉我步骤。',
+        '',
+        '报错原文：',
+        '```',
+        msg,
+        '```',
+      ];
+      if (it.detail) lines.push('', '附加现场：', '```', String(it.detail).slice(0, 4000), '```');
+      lines.push('');
+      lines.push('发生时间：' + (it.at || new Date().toISOString()));
+      lines.push('');
+      lines.push('请按这个顺序做：');
+      lines.push('1. 先定位：插件源码在本机，先找到它（搜 dsh-ty-workbench 目录，主逻辑在 client.js / index.js），');
+      lines.push('   再拿上面的报错原文去搜那段文案，找到真正抛出它的那一行，不要凭猜。');
+      lines.push('2. 再定性：环境缺依赖 / 配置没填 / 外部服务或网页改版 / 插件自身的 bug，是哪一种就说哪一种。');
+      lines.push('3. 能修的你自己动手修，改完跑一次能证明修好的验证（重走一遍这条路径，或跑插件自检）。');
+      lines.push('4. 修不了、或者需要我本人操作的（登录、验证码、地图 API Key 等），列成清单让我做。');
+      lines.push('');
+      lines.push('几条约束：');
+      lines.push('· 不要碰我的登录状态、账号、凭据，也不要把凭据内容打印出来。');
+      lines.push('· 改源码前先说清改哪个文件、哪一段；不确定的改动先问我，别删我的文件。');
+      lines.push('· 如果根因其实在我这边（少填了字段、选错了项目、外部网站改版），直接说清楚，');
+      lines.push('  不要为了让它"修好"去造一个假的成功。');
+      return lines.join('\n');
+    }
+
+    // 点一下 → 开一个新会话、把修复请求真的发给模型（不是只填草稿），让 agent 自己开工。
+    // sessions 服务不可用时退回「填草稿」：仍然是一键，只是最后要用户按一次回车。
+    async function handOverToAgent(diag) {
+      return sendPromptToNewSession(buildRepairPrompt(diag), 'workbenchRepair');
+    }
+
+    // 泛化入口：报错条上的「交给 DeepSeek 修复」也走这条通道，
+    // 只是 prompt 换成「这条报错」而不是「这次自检」。
+    async function handOverIssue(issue) {
+      return sendPromptToNewSession(buildIssuePrompt(issue), 'workbenchAutoFix');
+    }
+
+    async function sendPromptToNewSession(text, source) {
+      const ctx = appCtx;
+      if (!ctx) throw new Error('宿主上下文不可用，请刷新页面后重试');
+      const get = name => { try { return typeof ctx.get === 'function' ? ctx.get(name) : null; } catch (_) { return null; } };
+      const ws = get('uiWorkspace');
+      const sessions = get('sessions');
+
+      const openDraft = () => {
+        if (!ws || typeof ws.startSession !== 'function') return false;
+        ws.startSession(undefined, { prompt: text, clearPreviousDraft: true, whenDraftExists: 'replace' });
+        return true;
+      };
+
+      if (!sessions || typeof sessions.create !== 'function') {
+        if (openDraft()) return { mode: 'draft' };
+        throw new Error('当前 DSH 版本没有暴露 sessions 服务，无法自动发起修复会话');
+      }
+
+      const id = await sessions.create({});
+      // 先让用户看见这个会话，再投喂请求，避免"点了没反应"。
+      let opened = false;
+      try {
+        if (ws && typeof ws.openSession === 'function') { ws.openSession(id); opened = true; }
+      } catch (_) { /* 导航失败不影响发送 */ }
+      let reference = null;
+      try {
+        reference = sessions.retain(id, { source: source || 'workbenchRepair' });
+        // ready 正常几百毫秒就 resolve；万一宿主那边没开起来，别把按钮卡死在"正在交给…"。
+        await Promise.race([
+          reference.ready,
+          new Promise((_, reject) => setTimeout(() => reject(new Error('会话打开超时（20 秒），请刷新页面后重试')), 20000)),
+        ]);
+        const result = await reference.binding.session.prompt([{ type: 'text', text }], 'queue');
+        if (!result || result.ok !== true) {
+          const detail = result && result.error ? (result.error.code + ': ' + result.error.message) : '未知原因';
+          throw new Error('发送修复请求失败（' + detail + '）');
+        }
+      } catch (err) {
+        // 会话已建成但发不出去（权限/版本差异）时，退回填草稿，别让用户白点一次。
+        // 但如果会话已经打开，用户眼前就有这个空会话，再改草稿会窜到别的窗口——直接把错误抛给他。
+        if (!opened && openDraft()) return { mode: 'draft', sessionId: id };
+        throw err;
+      } finally {
+        try { if (reference) reference.release(); } catch (_) {}
+      }
+      return { mode: 'prompt', sessionId: id };
+    }
+
+    // ---------- 报错处的「交给 DeepSeek 修复」入口 ----------
+    // 一条报错真正有用的信息只有两样：在哪儿报的、原文是什么。按钮只做两件事——
+    // 把这两样打包成 prompt 发进新会话；把「已经发出去了」这个事实留在原地，避免连点。
+    // 开关关掉时整个入口不渲染（不是禁用），这样界面和「没这功能」长得一样，不干扰。
+    function FixButton({ where, message, detail, compact }) {
+      const s = useStore();
+      const cfg = (s.settings && s.settings.autoFix) || {};
+      const [busy, setBusy] = useState(false);
+      const [state, setState] = useState('');
+      const [err, setErr] = useState('');
+      if (cfg.enabled === false) return null;
+      const send = async () => {
+        // busy 挡连点，state 挡「已经交出去了」之后的重复提交：
+        // 按钮置灰只是视觉，真正拦住重复请求的必须是这里。
+        if (busy || state) return;
+        setBusy(true); setErr('');
+        try {
+          const r = await handOverIssue({ where, message, detail, at: new Date().toISOString() });
+          setState(r && r.mode === 'prompt'
+            ? '已交给 DeepSeek，正在新会话里排查'
+            : '已写好请求，在新会话里按回车发送');
+        } catch (e) {
+          setErr('没能交给 DeepSeek：' + String((e && e.message) || e));
+        } finally { setBusy(false); }
+      };
+      const btn = h('button', {
+        type: 'button',
+        className: 'wb-btn wb-fix-btn',
+        disabled: busy || !!state,
+        title: '把这个报错连同现场一起发给 DeepSeek，让它自己排查并修复',
+        onClick: send,
+      }, busy ? '正在提交…' : state ? '已提交' : err ? '重试提交' : (compact ? '交给 DeepSeek 修复' : '提交给 DeepSeek 修复'));
+      if (!state && !err) return btn;
+      return h('span', { className: 'wb-fix-state' }, btn,
+        state ? h('span', { className: 'ok' }, ' ✓ ' + state) : null,
+        err ? h('span', { className: 'bad' }, ' ' + err) : null);
+    }
+
+    // 内联报错条（.wb-alert danger）末尾挂的入口。传进来的 message 就是那条报错的可读原文。
+    function AlertFix({ where, message, detail }) {
+      return h('span', { className: 'wb-alert-fix' }, h(FixButton, { where, message, detail, compact: true }));
+    }
+
+    // 内联报错条在插件里散着十几处，逐处手改既漏又容易改坏；这里用一个装配器统一补。
+    // 只认 .wb-alert.danger（普通提醒、待办用的 .wb-alert 不动，它们在界面上是待办卡片不是故障）。
+    let wbCurrentTab = '工作 页';
+    const WB_TAB_LABELS = {
+      work: '工作', assistant: '助手', library: '文件库', 'report-format': '报告格式',
+      'report-compare': '报告比对', 'data-tools': '数据工具', 'land-market': '土地市场法',
+      'folder-template': '文件夹模板', settings: '设置', overview: '总览',
+      study: '学习', stock: '股票', alerts: '提醒',
+    };
+    function useAlertFixDecorator() {
+      const s = useStore();
+      const af = (s.settings && s.settings.autoFix) || {};
+      const on = af.enabled !== false;
+      const withWarn = !!af.includeWarn;
+      useEffect(() => {
+        if (!on) return;
+        if (typeof document === 'undefined' || !document.body || typeof MutationObserver === 'undefined') return;
+        let stopped = false;
+        const attach = node => {
+          // 判据用「里面有没有按钮」而不是打标记：React 重渲染把按钮冲掉时，
+          // 下一轮扫描要能补回来；打标记会让它永久失联。
+          if (stopped || !node || node.querySelector('.wb-fix-btn')) return;
+          // 只认工作台自己的报错条。document.body 是整页，别的插件/宿主的错误不该被我们接手。
+          if (typeof node.closest === 'function' && !node.closest('.wb-root')) return;
+          // .wb-no-fix 是「红色但不算故障」的：比如写回前的二次确认框，它不是在报错，
+          // 给这种东西挂「修复」按钮只会把人引偏。
+          if (typeof node.closest === 'function' && node.closest('.wb-no-fix')) return;
+          if (typeof node.classList !== 'undefined' && node.classList && node.classList.contains('wb-no-fix')) return;
+          const tEl = node.querySelector('.t');
+          const bEl = node.querySelector('.b');
+          const msg = [tEl && tEl.textContent, bEl && bEl.textContent].filter(Boolean).join(' —— ').trim()
+            || String(node.textContent || '').trim() || '（这条报错没有文字）';
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'wb-btn wb-fix-btn';
+          btn.textContent = '交给 DeepSeek 修复';
+          btn.style.marginLeft = 'auto';
+          btn.title = '把这个报错连同现场一起发给 DeepSeek，让它自己排查并修复';
+          btn.addEventListener('click', async () => {
+            if (btn.disabled) return;
+            btn.disabled = true;
+            btn.textContent = '正在提交…';
+            try {
+              const r = await handOverIssue({ where: wbCurrentTab, message: msg.slice(0, 2000), at: new Date().toISOString() });
+              btn.textContent = r && r.mode === 'prompt' ? '已提交，正在新会话排查' : '已写好请求，去新会话按回车';
+            } catch (e) {
+              btn.disabled = false;
+              btn.textContent = '提交失败，重试';
+              try { btn.title = String((e && e.message) || e); } catch (_) {}
+            }
+          });
+          node.appendChild(btn);
+        };
+        const detach = node => {
+          // 开关从「含黄色」改回「只红色」时，把已经挂在黄色条上的按钮收回去。
+          if (!node || node.closest('.wb-no-fix')) return;
+          const b = node.querySelector('.wb-fix-btn');
+          if (b) { try { b.remove(); } catch (_) {} }
+        };
+        const scope = withWarn ? '.wb-alert.danger, .wb-alert.warn' : '.wb-alert.danger';
+        const scan = () => {
+          try {
+            document.querySelectorAll(scope).forEach(attach);
+            if (!withWarn) document.querySelectorAll('.wb-alert.warn').forEach(detach);
+          } catch (_) {}
+        };
+        scan();
+        const mo = new MutationObserver(scan);
+        try { mo.observe(document.body, { childList: true, subtree: true }); } catch (_) {}
+        return () => { stopped = true; try { mo.disconnect(); } catch (_) {} };
+      }, [on, withWarn]);
+    }
+
     function EnvChecklist({ diag, onRefresh, onFix, fixBusy }) {
+      const [handBusy, setHandBusy] = useState(false);
+      const [handInfo, setHandInfo] = useState('');
       const ROWS = [
         { key: 'python', title: 'Python + openpyxl（表格导出后处理）' },
         { key: 'opencli', title: 'OpenCLI（浏览器通道 / 抓取）' },
@@ -9549,6 +9837,19 @@ window.__ModuleLoader__.load({
         if (key === 'scanner' && b.executable) bits.push(b.executable);
         return bits.length ? h('div', { className: 'wb-hint', style: { marginTop: 2, opacity: 0.85 } }, bits.join(' · ')) : null;
       };
+      // 数据工具：每个面板一行，状态分四档（就绪 / 缺脚本 / 未实现 / 需凭据）。
+      // 未实现和需凭据不是故障，用灰字说明原因，别让用户去装东西白费功夫。
+      const TOOL_TONE = {
+        ready: { tag: 'green', text: '就绪' },
+        missing: { tag: 'warn', text: '缺脚本' },
+        'not-shipped': { tag: 'grey', text: '未随包提供' },
+        unavailable: { tag: 'grey', text: '未实现' },
+        'needs-credential': { tag: 'grey', text: '需自己的凭据' },
+      };
+      const tools = diag && diag.tools && Array.isArray(diag.tools.items) ? diag.tools.items : null;
+      // 「一键修复」只要有任何一项没就绪就显示：早先只在 python/opencli/scanner 缺失时出现，
+      // 于是「只缺 tycpv」的用户看不到按钮，以为坏了。
+      const anyMissing = !!(diag && diag.summary && diag.summary.missing && diag.summary.missing.length);
       return h('div', { style: { marginBottom: 4 } },
         ROWS.map(r => {
           const b = block(r.key);
@@ -9562,20 +9863,83 @@ window.__ModuleLoader__.load({
             ),
           );
         }),
-        (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
+        tools ? h('div', { style: { marginTop: 10 } },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4 } },
+            h('span', { className: 'wb-tag ' + (diag.tools.ok ? 'green' : 'warn') }, diag.tools.ok ? '数据工具就绪' : '数据工具有缺项'),
+            h('span', { className: 'wb-hint' },
+              '脚本来源：' + (diag.tools.toolboxSource === 'bundled' ? '插件随包（无需另装评估工具箱）'
+                : diag.tools.toolboxSource === 'installed' ? '本机评估工具箱'
+                  : '未找到（随包副本也缺失，插件可能不完整）')),
+          ),
+          tools.map(t => {
+            const tone = TOOL_TONE[t.state] || { tag: 'grey', text: t.state };
+            return h('div', { key: 'tool-' + t.id, style: { display: 'flex', gap: 10, alignItems: 'flex-start', padding: '6px 0', borderTop: '1px solid var(--dsw-alias-border-l1,#e3e6e8)' } },
+              h('span', { className: 'wb-tag ' + tone.tag, style: { flex: '0 0 auto', marginTop: 1 } }, tone.text),
+              h('div', { style: { flex: 1, minWidth: 0 } },
+                h('div', { className: 't' }, t.name),
+                h('div', { className: 'wb-hint', style: { marginTop: 2, opacity: 0.85, wordBreak: 'break-all' } },
+                  (t.state === 'ready' ? '需要：' + t.needs : (t.detail || ('需要：' + t.needs)))),
+              ),
+            );
+          }),
+          diag.tools.summary && (diag.tools.summary.unavailable && diag.tools.summary.unavailable.length)
+            ? h('p', { className: 'wb-hint', style: { margin: '6px 0 0' } },
+              '以下数据源当前插件版本没有实现，装任何依赖都不会变可用：' + diag.tools.summary.unavailable.join('、') + '。')
+            : null,
+          // 脚本齐全但 Python 包缺失时，这里直接说清楚缺哪几个包——这是新手最常见的卡点。
+          Array.isArray(diag.tools.pythonMissing) && diag.tools.pythonMissing.length
+            ? h('p', { className: 'wb-hint', style: { margin: '6px 0 0', color: 'var(--dsw-alias-text-warn,#c2760c)' } },
+              '当前 Python 缺少：' + diag.tools.pythonMissing.map(m => ({ openpyxl: 'openpyxl', docx: 'python-docx', lxml: 'lxml', requests: 'requests', fitz: 'PyMuPDF' }[m] || m)).join('、') + '（点「自动修复」，或交给 DeepSeek）')
+            : null,
+          diag.tools.guidance
+            ? h('p', { className: 'wb-hint', style: { margin: '6px 0 0' } }, diag.tools.guidance)
+            : null,
+        ) : null,
+        anyMissing
           ? h('p', { className: 'wb-hint', style: { margin: '8px 0 0' } }, '未就绪：' + diag.summary.missing.join('、') + '。补齐后可点「重新检测」。')
           : null,
-        h('div', { style: { marginTop: 8, display: 'flex', gap: 8, alignItems: 'center' } },
-          h(Btn, { className: 'sm', onClick: onRefresh }, '重新检测'),
-          (diag && diag.summary && diag.summary.missing && diag.summary.missing.some(x => ['Python+openpyxl', 'OpenCLI', '扫描依赖'].includes(x)))
-            ? h(Btn, { className: 'sm', variant: 'pri', disabled: fixBusy, onClick: () => onFix && onFix(['python', 'opencli']) }, fixBusy ? '正在修复…' : '一键修复运行环境')
+        anyMissing
+          ? h('p', { className: 'wb-hint', style: { margin: '8px 0 0', opacity: 0.9 } },
+            '「自动修复」只跑内置的两个固定动作（装 Python 包、装 OpenCLI）。其余情况——比如 tycpv 路径不对、代理挡住下载、脚本目录缺失——它修不了，请用右边那个交给 DeepSeek 的模型实际动手。')
+          : null,
+        h('div', { style: { marginTop: 8, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+          h(Btn, { className: 'sm', onClick: onRefresh, disabled: fixBusy || handBusy }, '重新检测'),
+          anyMissing
+            ? h(Btn, { className: 'sm', disabled: fixBusy || handBusy, onClick: () => onFix && onFix(['python', 'opencli']) }, fixBusy ? '正在修复…' : '自动修复')
             : null,
+          // 这个按钮始终在：哪怕自检全绿，用户也可能遇到「某项其实用不了」的情况，交给模型实地去查。
+          h(Btn, {
+            className: 'sm',
+            variant: 'pri',
+            disabled: fixBusy || handBusy,
+            onClick: async () => {
+              setHandBusy(true); setHandInfo('');
+              try {
+                const r = await handOverToAgent(diag);
+                setHandInfo(r.mode === 'draft'
+                  ? '已经把修复请求填进新会话的输入框，按回车就开始。'
+                  : '已开会话 ' + String(r.sessionId || '').slice(0, 12) + '，修复请求已发出，切到那个会话看进展。');
+              } catch (err) {
+                setHandInfo('交给 DeepSeek 失败：' + String((err && err.message) || err));
+              } finally {
+                setHandBusy(false);
+              }
+            },
+          }, handBusy ? '正在交给 DeepSeek…' : (anyMissing ? '交给 DeepSeek 修复' : '让 DeepSeek 复查')),
         ),
+        handInfo
+          ? h('p', {
+            className: 'wb-hint',
+            style: { margin: '6px 0 0', color: /失败/.test(handInfo) ? 'var(--dsw-alias-text-danger,#c62828)' : undefined },
+          }, handInfo)
+          : null,
       );
     }
 
     // ---------- settings ----------
     function Settings({ s, toast }) {
+      // 报错自动修复的开关（defaults/normalizeState 里已带默认值，这里只取用）
+      const af = s.settings.autoFix || { enabled: true, includeWarn: false };
       // 数据落盘（目录可改，默认 D:\天源评估\个人工作台）
       const [dirInfo, setDirInfo] = useState(null);
       const [dirDraft, setDirDraft] = useState('');
@@ -9678,7 +10042,7 @@ window.__ModuleLoader__.load({
             const missing = [];
             if (d.python && !d.python.ok) missing.push('Python');
             if (d.opencli && !d.opencli.ok) missing.push('OpenCLI');
-            if (missing.length) { setFixInfo('部分已尝试，但 ' + missing.join('、') + ' 仍未就绪，请查看提示。'); toast('修复未完全成功', 'warn'); }
+            if (missing.length) { setFixInfo('部分已尝试，但 ' + missing.join('、') + ' 仍未就绪，请查看各项提示。'); toast('修复未完全成功', 'warn'); }
             else { setFixInfo('运行环境已就绪。'); toast('运行环境修复完成', 'ok'); }
             await runEnvDiag();
           } else {
@@ -9781,6 +10145,26 @@ window.__ModuleLoader__.load({
               ? h(EnvChecklist, { diag: envDiag, onRefresh: runEnvDiag, onFix: runEnvFix, fixBusy })
               : null,
         fixInfo ? h('p', { className: 'wb-hint', style: { marginTop: 6 } }, fixInfo) : null,
+        Sub('报错自动修复'),
+        h('div', { className: 'wb-hint', style: { marginBottom: 8 } },
+          '开着的时候，报错条右边会多一个「交给 DeepSeek 修复」：点一下就把这条报错的原文连同所在页面发给 DeepSeek，在新会话里让它自己定位、修好、并把修不了的列出来。只发报错文字，不发你的项目数据，也不碰登录态和凭据。'),
+        h('div', { className: 'wb-row', style: { marginBottom: 0, display: 'block' } },
+          h('label', { className: 'wb-hint', style: { display: 'flex', gap: 6, alignItems: 'center' } },
+            h('input', {
+              type: 'checkbox',
+              checked: af.enabled !== false,
+              onChange: ev => patch('settings', x => ({ ...x, autoFix: { ...(x.autoFix || {}), enabled: ev.target.checked } })),
+            }),
+            '在报错处显示「交给 DeepSeek 修复」按钮'),
+          h('label', { className: 'wb-hint', style: { display: 'flex', gap: 6, alignItems: 'center', marginTop: 6, opacity: af.enabled === false ? 0.5 : 1 } },
+            h('input', {
+              type: 'checkbox',
+              disabled: af.enabled === false,
+              checked: !!af.includeWarn,
+              onChange: ev => patch('settings', x => ({ ...x, autoFix: { ...(x.autoFix || {}), includeWarn: ev.target.checked } })),
+            }),
+            '提醒类（黄色）也显示按钮 —— 默认只在红色报错上出现，免得提醒也变成待修故障'),
+        ),
         Sub('内置数据'),
         h('div', { className: 'wb-row', style: { marginBottom: 0 } },
           h(Btn, { variant: 'pri', onClick: reseed }, '重新导入内置考试日历'),
@@ -12137,7 +12521,7 @@ window.__ModuleLoader__.load({
             '（必须逐条勾选；不做一键全选写回。）'),
           confirming
             ? h('div', null,
-              h('div', { className: 'wb-alert danger' },
+              h('div', { className: 'wb-alert danger wb-no-fix' },
                 h('div', { className: 't' }, '确认写回：' + picked.length + ' 处 / 覆盖 ' + pickedNodeCount + ' 个节点'),
                 h('div', { className: 'b' }, '确认后会立刻覆盖这些节点当前的正文内容。写前会核对线上节点树哈希，期间被人改过就整体中止，不会覆盖别人的改动。')),
               h('div', { className: 'wb-row' },
@@ -12329,13 +12713,18 @@ window.__ModuleLoader__.load({
       // 重开面板、刷新页面、重启宿主后都回到上次离开时的界面，而不是首页。
       const ui = s.settings.ui || {};
       const tab = KEPT.includes(ui.tab) ? ui.tab : 'work';
+      wbCurrentTab = WB_TAB_LABELS[tab] ? WB_TAB_LABELS[tab] + ' 页' : '个人工作台';
+      // 报错条统一挂「交给 DeepSeek 修复」（设置里可关）。放在页面级，覆盖所有子页。
+      useAlertFixDecorator();
       // 提示条：后一条提示必须顶掉前一条**连同它的定时器** —— 否则 3.2 秒前那条提示的
       // 定时器会把刚弹出的新提示提前清掉（保存 = 停在表单后连着点几下就能撞上）。
       const toastTimer = useRef(null);
       const toast = (m, lv) => {
-        setToastMsg({ m, lv: lv || 'info' });
+        const lvl = lv || 'info';
+        setToastMsg({ m, lv: lvl });
         if (toastTimer.current) clearTimeout(toastTimer.current);
-        toastTimer.current = setTimeout(() => { toastTimer.current = null; setToastMsg(null); }, 3200);
+        // 报错类留久一点：3.2 秒既看不清，也不够点「交给 DeepSeek 修复」。
+        toastTimer.current = setTimeout(() => { toastTimer.current = null; setToastMsg(null); }, lvl === 'danger' ? 12000 : lvl === 'warn' ? 8000 : 3200);
       };
       const go = (t, sb) => {
         if (tab === 'report-format' && t !== tab && reportDirty && !confirm('报告格式有未保存或未确认的修改，离开将丢失草稿，继续吗？')) return;
@@ -12481,7 +12870,9 @@ window.__ModuleLoader__.load({
           tab === 'stock' ? h(Stock, { s, toast, refresh }) :
           tab === 'alerts' ? h(Alerts, { s }) : h(Settings, { s, toast }),
         dockOpen ? h(AssistantDock, { onClose: () => setDockOpen(false) }) : null,
-        toastMsg && h('div', { style: { position: 'fixed', bottom: 24, right: 24, zIndex: 10000, padding: '10px 16px', borderRadius: 8, background: toastMsg.lv === 'danger' ? '#c0392b' : toastMsg.lv === 'warn' ? '#a35b00' : '#1d4ed8', color: '#fff', fontSize: 12, boxShadow: '0 6px 20px rgba(0,0,0,.3)' } }, toastMsg.m),
+        toastMsg && h('div', { style: { position: 'fixed', bottom: 24, right: 24, zIndex: 10000, maxWidth: 520, padding: '10px 16px', borderRadius: 8, background: toastMsg.lv === 'danger' ? '#c0392b' : toastMsg.lv === 'warn' ? '#a35b00' : '#1d4ed8', color: '#fff', fontSize: 12, boxShadow: '0 6px 20px rgba(0,0,0,.3)', display: 'flex', alignItems: 'center', gap: 12 } },
+          h('span', { style: { flex: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, toastMsg.m),
+          (toastMsg.lv === 'danger' || (toastMsg.lv === 'warn' && (s.settings.autoFix || {}).includeWarn)) ? h(FixButton, { where: wbCurrentTab, message: toastMsg.m }) : null),
       ));
     }
 
@@ -12520,11 +12911,16 @@ window.__ModuleLoader__.load({
       componentDidCatch(err) { wbDiag({ renderError: String((err && err.stack) || err).slice(0, 800) }); }
       render() {
         if (!this.state.err) return this.props.children;
+        const raw = String((this.state.err && this.state.err.stack) || this.state.err);
         return h('div', { className: 'wb-root' }, h('div', { className: 'wb-wrap' },
           h('h1', { className: 'wb-h1' }, '个人工作台'),
           h('p', { className: 'wb-sub' }, '面板渲染出错，已捕获，以下是原始信息'),
+          // 渲染崩溃是最该一键交出去的一类：用户看到的只有堆栈，界面上什么也点不了。
+          h('div', { className: 'wb-alert danger', style: { marginBottom: 10 } },
+            h('div', { className: 't' }, '界面崩溃，可把现场交给 DeepSeek 排查'),
+            h(AlertFix, { where: '面板渲染', message: raw.slice(0, 2000), detail: '面板组件渲染时抛出异常，已由错误边界捕获。' })),
           h('pre', { style: { whiteSpace: 'pre-wrap', fontSize: 12, lineHeight: 1.5, padding: 12, border: '1px solid var(--dsw-alias-border-l1,#e5e5e5)', borderRadius: 8 } },
-            String((this.state.err && this.state.err.stack) || this.state.err))));
+            raw)));
       }
     }
 
@@ -12542,7 +12938,8 @@ window.__ModuleLoader__.load({
       const toast = (msg, kind) => {
         setLiteToast({ msg, kind });
         if (toastTimer.current) clearTimeout(toastTimer.current);
-        toastTimer.current = setTimeout(() => setLiteToast(null), 3000);
+        // 和主面板一致：报错留久一点，否则「交给 DeepSeek 修复」还没点就没了。
+        toastTimer.current = setTimeout(() => setLiteToast(null), kind === 'danger' ? 12000 : 3000);
       };
       React.useEffect(() => () => { if (toastTimer.current) clearTimeout(toastTimer.current); }, []);
       const load = async () => {
@@ -12565,7 +12962,9 @@ window.__ModuleLoader__.load({
         : cli.expired ? '本地凭据已过期' + (cli.expiresAt ? '（' + fmtExp(cli.expiresAt) + '）' : '') + '，请在「工作 → 连接设置」点「授权 CLI」'
         : '无有效本地凭据，请在「工作 → 连接设置」点「授权 CLI」';
       return h('div', { style: { padding: '10px 12px', fontSize: 12, color: 'var(--dsw-alias-label-primary,#222)', overflow: 'auto', height: '100%', boxSizing: 'border-box' } },
-        liteToast && h('div', { style: { position: 'fixed', top: 14, right: 14, zIndex: 99, padding: '6px 12px', borderRadius: 8, background: liteToast.kind === 'danger' ? 'var(--dsw-alias-state-error-primary,#c0392b)' : 'var(--dsw-alias-state-success-primary,#2e7d32)', color: '#fff', fontSize: 12, boxShadow: '0 2px 8px rgba(0,0,0,.25)' } }, liteToast.msg),
+        liteToast && h('div', { style: { position: 'fixed', top: 14, right: 14, zIndex: 99, padding: '6px 12px', borderRadius: 8, background: liteToast.kind === 'danger' ? 'var(--dsw-alias-state-error-primary,#c0392b)' : 'var(--dsw-alias-state-success-primary,#2e7d32)', color: '#fff', fontSize: 12, boxShadow: '0 2px 8px rgba(0,0,0,.25)', display: 'flex', alignItems: 'center', gap: 8, maxWidth: 420 } },
+          h('span', { style: { flex: 1, whiteSpace: 'pre-wrap', wordBreak: 'break-word' } }, liteToast.msg),
+          liteToast.kind === 'danger' ? h(FixButton, { where: '侧栏工作台', message: liteToast.msg, compact: true }) : null),
         h('div', { style: { display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 } },
           h('b', null, '个人工作台'),
           h('button', { className: 'wb-btn sm', onClick: load, disabled: busy }, busy ? '检查中…' : '刷新')),

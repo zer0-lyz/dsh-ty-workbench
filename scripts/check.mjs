@@ -20,7 +20,7 @@
  * 退出码：0 通过，1 失败。任何一项失败都会打印具体原因。
  */
 import { dirname, join } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { readFileSync, readdirSync } from 'node:fs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -34,7 +34,8 @@ const ok = (msg) => console.log('  ✓ ' + msg);
 console.log('[1/6] 模块导入');
 let mod;
 try {
-  mod = await import(join(ROOT, 'index.js'));
+  // Windows 下 import() 绝对路径必须转成 file:// URL，直接传 C:\... 会抛 ERR_UNSUPPORTED_ESM_URL_SCHEME。
+  mod = await import(pathToFileURL(join(ROOT, 'index.js')).href);
 } catch (e) {
   console.error('  ✗ 模块无法 import：' + (e && e.message));
   console.error(String(e && e.stack || e).split('\n').slice(0, 8).join('\n'));
