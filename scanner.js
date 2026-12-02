@@ -332,7 +332,7 @@ export async function startScan(opts) {
   // 探测期间另一个请求可能已启动任务；再次检查以防并发开启两个扫描。
   if (S.running) return { ok: true, already: true, id: S.id, status: status() };
   if (!py) {
-    return { ok: false, error: '未找到可用的 Python 3（可设置环境变量 DSH_PYTHON 指向 python.exe）' };
+    return { ok: false, error: '未找到可用的 Python 3（可设置环境变量 DSH_WORKBENCH_PYTHON 指向 python.exe）' };
   }
   if (!existsSync(SCRIPT)) return { ok: false, error: '扫描脚本缺失：' + SCRIPT };
 

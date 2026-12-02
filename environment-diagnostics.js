@@ -55,7 +55,7 @@ function scannerGuidance(modules) {
   const missing = SCANNER_MODULES.filter(m => !modules[m]);
   if (!missing.length) return null;
   const names = missing.map(m => ({ docx: 'python-docx', openpyxl: 'openpyxl', xlrd: 'xlrd', fitz: 'PyMuPDF' }[m]));
-  return '扫描/知识库/文档解析需要：' + names.join('、') + '。可在该解释器下执行 pip install ' + names.join(' ') + '，或设置 DSH_PYTHON 指向依赖齐全的解释器。';
+  return '扫描/知识库/文档解析需要：' + names.join('、') + '。可在该解释器下执行 pip install ' + names.join(' ') + '，或设置 DSH_WORKBENCH_PYTHON 指向依赖齐全的解释器。';
 }
 
 /**
@@ -121,7 +121,7 @@ export async function diagnoseEnvironment(options = {}) {
     executable: scanner.executable,
     modules: scannerModules || {},
     guidance: !scanner.executable
-      ? '未找到可用的 Python 3，扫描/知识库/文档解析不可用。请安装 Python 3.10+（或设置 DSH_PYTHON）。'
+      ? '未找到可用的 Python 3，扫描/知识库/文档解析不可用。请安装 Python 3.10+（或设置 DSH_WORKBENCH_PYTHON）。'
       : (scannerOk ? null : scannerGuidance(scannerModules || {})),
   };
 
