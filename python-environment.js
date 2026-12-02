@@ -20,6 +20,7 @@ function candidatesFor(options) {
   add(env.DSH_WORKBENCH_PYTHON, 'DSH_WORKBENCH_PYTHON');
   add(env.WORKBENCH_PYTHON, 'WORKBENCH_PYTHON');
   add(env.PYTHON, 'PYTHON');
+  add(env.DSH_PYTHON, 'DSH_PYTHON'); // 兼容别名：历史版本只认 DSH_PYTHON
   const home = options.homeDir ?? homedir();
   const venvPython = venv => path.join(venv, windows ? 'Scripts' : 'bin', windows ? 'python.exe' : 'python3');
   if (typeof home === 'string' && home.trim()) add(venvPython(path.join(home, '.dsh', 'workbench-venv')), 'workbench-venv');

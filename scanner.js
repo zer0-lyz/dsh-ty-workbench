@@ -81,10 +81,18 @@ export function status() {
   };
 }
 
-/** 找一个可用的 python：优先环境变量，其次 python / py / python3 */
+/** 找一个可用的 python：优先环境变量，其次 python / py / python3。
+ *  显式覆盖变量与 python-environment.js 对齐（DSH_WORKBENCH_PYTHON > WORKBENCH_PYTHON > PYTHON），
+ *  保留历史 DSH_PYTHON 作为兼容别名排在最后，避免「诊断引导设置 DSH_WORKBENCH_PYTHON 但扫描只认 DSH_PYTHON」的错位。 */
 function findPython() {
   const cands = [];
-  if (process.env.DSH_PYTHON) cands.push({ cmd: process.env.DSH_PYTHON, pre: [] });
+  const explicit = [
+    process.env.DSH_WORKBENCH_PYTHON,
+    process.env.WORKBENCH_PYTHON,
+    process.env.PYTHON,
+    process.env.DSH_PYTHON, // 兼容别名：历史版本只认这个
+  ].find(v => typeof v === 'string' && v.trim());
+  if (explicit) cands.push({ cmd: explicit, pre: [] });
   // macOS 移植：优先工作台专用 venv（PyYAML/PyMuPDF 等装在这里），
   // 否则系统 python3 缺依赖会报「扫描脚本退出码 1」。
   cands.push({

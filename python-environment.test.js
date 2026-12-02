@@ -55,6 +55,16 @@ mockTest('workbench overrides precede dedicated venv, then generic override', t 
   result = diagnosePythonEnvironment({ ...options, env: { PATH: '' } });
   assert.equal(result.executable, dedicated); assert.equal(result.attempts[0].source, 'workbench-venv');
 });
+mockTest('DSH_PYTHON legacy alias is honored after the new override chain', t => {
+  const root = fixture(t), dshLegacy = path.join(root, 'dsh-legacy-python'), generic = path.join(root, 'generic-python');
+  executable(dshLegacy, ready); executable(generic, ready);
+  const options = { cwd: root, homeDir: root, platform: 'linux', venvPaths: [] };
+  // 只有历史别名时仍被认（兼容），但被新变量 DSH_WORKBENCH_PYTHON 覆盖时让位。
+  let result = diagnosePythonEnvironment({ ...options, env: { DSH_PYTHON: dshLegacy, PATH: '' } });
+  assert.equal(result.executable, dshLegacy); assert.equal(result.attempts[0].source, 'DSH_PYTHON');
+  result = diagnosePythonEnvironment({ ...options, env: { DSH_WORKBENCH_PYTHON: generic, DSH_PYTHON: dshLegacy, PATH: '' } });
+  assert.equal(result.executable, generic);
+});
 mockTest('finds optional DSH workspace runtime without a PATH Python', async t => {
   const root = fixture(t);
   for (const [platform, relative] of [['darwin', 'bin/python3'], ['linux', 'bin/python3'], ['win32', 'python.exe']]) {
