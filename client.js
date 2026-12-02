@@ -2061,7 +2061,7 @@ window.__ModuleLoader__.load({
       ];
 
       const memberRows = [
-        // 执行部门 / 项目合伙人 / 项目经理 都是普通输入框（不用 datalist：Chrome 会在输入框右侧
+        // 执行部门 / 项目合伙人 / 项目经理 都是普通输入框（不用 datalist：浏览器会在输入框右侧
         // 画一个下拉箭头，和「参与人员」那一格看起来不一致）
         [L('执行部门', 1), V(inp('team.dept', { placeholder: '默认三部' })), L('项目合伙人', 1), V(inp('team.partner', { placeholder: '默认合伙人A' }))],
         [L('项目经理', 1), V(tagBox('team.managers', '输入姓名后回车', MANAGERS)), L('参与人员', 1), V(memberBox)],
@@ -2415,7 +2415,7 @@ window.__ModuleLoader__.load({
         else if (kind === 'sidebar') toast('已在右侧栏打开' + label);
         else toast('自动开窗被拦，请手动打开：' + url, 'warn');
       };
-      // 同步通道体检：打开天源首页看你的 Chrome 里是否已登录（只读，不写数据）。
+      // 同步通道体检：打开天源首页看你的浏览器里是否已登录（只读，不写数据）。
       const checkTyLogin = async () => {
         if (tyLoginBusy) return tyLogin;
         setTyLoginBusy(true);
@@ -2432,7 +2432,7 @@ window.__ModuleLoader__.load({
           setTyLoginBusy(false);
         }
       };
-      // 自动填表：宿主用 opencli 驱动你自己的 Chrome，把四组页签填进天源网页表单。
+      // 自动填表：宿主用 opencli 驱动你自己的浏览器，把四组页签填进天源网页表单。
       // 注意天源保存接口永远返回 HTTP 200，成败由引擎「保存后回读」判定，所以这里只信 ok 字段。
       const doSync = async () => {
         if (upBusy) return;
@@ -2443,7 +2443,7 @@ window.__ModuleLoader__.load({
             const st = await checkTyLogin();
             if (!st || st.loggedIn !== true) {
               setUpRes({ ok: false, msg: '同步通道不可用：' + ((st && st.msg) || '未知原因') });
-              toast('同步通道不可用：先在你的 Chrome 里登录天源（点「检查登录状态」）', 'warn');
+              toast('同步通道不可用：先在你的浏览器里登录天源（点「检查登录状态」）', 'warn');
               return;
             }
           }
@@ -2499,7 +2499,7 @@ window.__ModuleLoader__.load({
           '线上项目编号：' + (upRes.online.code || '—')
           + ' · 受理号：' + (upRes.online.acceptNo || '—')
           + (upRes.online.name ? '（' + upRes.online.name + '）' : '')) : null,
-        h('div', { style: { color: '#666' } }, '通道：opencli 驱动你的 Chrome' + (upRes.cdpCalls ? (' · ' + upRes.cdpCalls + ' 次往返') : '')),
+        h('div', { style: { color: '#666' } }, '通道：opencli 驱动你的浏览器' + (upRes.cdpCalls ? (' · ' + upRes.cdpCalls + ' 次往返') : '')),
         upRes.applied && upRes.applied.length ? h('div', null, '已填 ' + upRes.applied.length + ' 项：' + upRes.applied.join('、')) : null,
         upRes.mismatches && upRes.mismatches.length ? h('div', { style: { color: '#c0392b' } }, '回读不一致：' + upRes.mismatches.join('；')) : null,
         (upRes.notes || []).length ? h('div', { style: { color: '#8a6d3b' } }, (upRes.notes || []).join('；')) : null,
@@ -2507,8 +2507,8 @@ window.__ModuleLoader__.load({
       ) : null;
       const upModal = upOpen ? h(Modal, { title: '同步到线上 · 天源', onClose: () => setUpOpen(false) },
         h('p', { className: 'wb-hint', style: { marginTop: 0 } },
-          '「同步到天源（自动填表）」用 opencli 驱动你自己的 Chrome：按四组页签逐项填写并保存，保存后自动回读校验。'
-          + '前提是你的 Chrome 里登录着天源（点下面「检查登录状态」）。'
+          '「同步到天源（自动填表）」用 opencli 驱动你自己的浏览器：按四组页签逐项填写并保存，保存后自动回读校验。'
+          + '前提是你的浏览器里登录着天源（点下面「检查登录状态」）。'
           + '天源开放接口只允许读项目和写「参与人员 / 公司负责人」，其余写入只能在网页表单里做，所以下面仍保留清单，供手工核对。'
           + (f.tyId ? '本项目已关联天源（ID ' + f.tyId + '）。' : '本项目还没有关联天源项目，将走「线上新建」。')),
         h('div', { className: 'wb-row', style: { marginBottom: 10 } },
@@ -2525,7 +2525,7 @@ window.__ModuleLoader__.load({
                   : '浏览器：未登录天源'),
           h('button', {
             type: 'button', className: 'pf-btn sm', disabled: tyLoginBusy,
-            title: '检查你的 Chrome 里是否已登录天源（只读，不写数据）',
+            title: '检查你的浏览器里是否已登录天源（只读，不写数据）',
             onClick: () => checkTyLogin(),
           }, tyLoginBusy ? '检查中…' : '检查登录状态')),
         syncPanel,
@@ -6376,7 +6376,7 @@ window.__ModuleLoader__.load({
         setReportDialog({
           token, project: p, status: 'confirm',
           method: 'web',              // web=网页端原生（默认，内容最全）| json=本地重建
-          engine: 'browser',          // browser=真实浏览器（默认）| mcp=天源 MCP 直连（不依赖 Chrome）
+          engine: 'browser',          // browser=真实浏览器（默认）| mcp=天源 MCP 直连（不依赖浏览器）
           companies: [], selected: [], loadingCompanies: true,
           types: [1, 2], mode: 'current',   // current=导出当前版本 | refresh=生成新版本
           webProbe: null, webReports: null, mcpProbe: null, mcpReports: null,
@@ -6542,8 +6542,8 @@ window.__ModuleLoader__.load({
           // 引擎选择（仅原生导出模式）：浏览器 vs MCP 直连
           isWeb ? h('div', { className: 'wb-sec', style: { margin: '10px 0 0' } },
             h('div', { className: 'wb-sec-h' }, h('h2', null, '取数通道')),
-            [['browser', '真实浏览器（默认）', '通过 opencli 驱动你正在用的 Chrome 下载；支持「导出当前版本」与「生成新版本」。'],
-             ['mcp', '天源 MCP 直连', '直接调天源 MCP 接口下载，不依赖 Chrome/opencli；只支持「导出当前版本」。']].map(([k, t, desc]) =>
+            [['browser', '真实浏览器（默认）', '通过 opencli 驱动你正在用的浏览器下载；支持「导出当前版本」与「生成新版本」。'],
+             ['mcp', '天源 MCP 直连', '直接调天源 MCP 接口下载，不依赖浏览器/opencli；只支持「导出当前版本」。']].map(([k, t, desc]) =>
               h('label', { key: k, style: { display: 'block', padding: '7px 0', cursor: d.status === 'confirm' ? 'pointer' : 'default', opacity: d.status === 'confirm' ? 1 : .6 } },
                 h('input', { type: 'radio', name: 'rd-engine', checked: d.engine === k, disabled: d.status !== 'confirm', onChange: () => update({ engine: k }) }),
                 h('b', null, ' ' + t),
@@ -6573,10 +6573,10 @@ window.__ModuleLoader__.load({
           isWeb && !isMcp && d.webProbe && !webOk && d.status === 'confirm' ? h('div', { className: 'wb-sec', style: { marginTop: 8, padding: 10 } },
             h('div', { className: 'wb-label' }, '需要用你已登录天源的浏览器'),
             h('div', { className: 'wb-hint', style: { marginBottom: 6 } },
-              '这个功能通过 opencli 驱动你正在用的 Chrome（不读取、不导出 Cookie，也不改动天源接口）。请先在天源网页上完成登录，并保持 Chrome 开着，然后点「重新检测」。'),
+              '这个功能通过 opencli 驱动你正在用的浏览器（不读取、不导出 Cookie，也不改动天源接口）。请先在天源网页上完成登录，并保持浏览器开着，然后点「重新检测」。'),
             (d.webProbe && d.webProbe.code === 'NO_OPENCLI') ? h('div', { className: 'wb-alert danger', style: { marginBottom: 6 } }, '未找到 opencli（浏览器通道）。请安装 opencli 后重试。') : null,
             h('div', { className: 'wb-row' },
-              h('span', { className: 'wb-hint' }, '请在你的 Chrome 里登录天源后点右侧按钮。'),
+              h('span', { className: 'wb-hint' }, '请在你的浏览器里登录天源后点右侧按钮。'),
               h(Btn, { variant: 'pri', disabled: d.tyLogging, onClick: async () => {
                 update({ tyLogging: true, tyLoginError: '' });
                 try {
@@ -6633,7 +6633,7 @@ window.__ModuleLoader__.load({
               : d.companyError ? h('div', { className: 'wb-alert danger' },
                   h('div', null, '读取公司失败：' + d.companyError),
                   d.companyExpired ? h('div', { className: 'wb-hint', style: { marginTop: 8 } },
-                    '天源未登录：请在你的 Chrome 里登录天源后点下面的「重新检测」。')
+                    '天源未登录：请在你的浏览器里登录天源后点下面的「重新检测」。')
                   : d.companyBridgeDown ? h('div', { style: { marginTop: 8 } },
                     h(Btn, {
                       className: 'sm',
@@ -6673,7 +6673,7 @@ window.__ModuleLoader__.load({
                       },
                     }, '重新检测'),
                     h('div', { className: 'wb-hint', style: { marginTop: 6 } },
-                      '先在 Chrome 里确认「OpenCLI」扩展是启用状态（地址栏输入 chrome://extensions 查看），再点「重新检测」。'))
+                      '先在浏览器里确认「OpenCLI」扩展是启用状态（打开浏览器的扩展管理页查看），再点「重新检测」。'))
                   : null)
               : !(d.companies || []).length ? h('div', { className: 'wb-hint' }, '未找到公司')
               : h('div', null,
@@ -8088,7 +8088,7 @@ window.__ModuleLoader__.load({
         if (!/^\d{6,}$/.test(tyPid) || !/^\d{6,}$/.test(tyCid)) { setMsg('填天源项目ID / 被评估单位ID（底稿网址里的两段数字）'); return; }
         saveTy(tyPid, tyCid);
         setBusy('upload'); setUpJob(null); setDraftState(null);
-        setMsg(dry ? '正在比对底稿现状…' : '正在上传：本机 Chrome 会被切到「车辆」科目页');
+        setMsg(dry ? '正在比对底稿现状…' : '正在上传：本机浏览器会被切到「车辆」科目页');
         try {
           const d = await api('/vehicle/upload', { method: 'POST', headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ root, company, projectId: tyPid, companyId: tyCid, dryRun: !!dry, overwrite }) });
@@ -8234,7 +8234,7 @@ window.__ModuleLoader__.load({
               rows,
             })),
           h(Card, { title: '③ 上传到天源底稿（权证索引）' },
-            h('div', { className: 'wb-hint' }, '把归档好的行驶证 / 登记证按车牌写进天源底稿「车辆」科目的「权证索引」列。天源没有开放上传接口，这里驱动本机 Chrome 真实操作：自动打开底稿页、拿编辑锁、逐份上传、最后一次性保存。两个 ID 在底稿网址里：/ty/operation/<项目ID>/<单位ID>/asset-based-approach/draft。'),
+            h('div', { className: 'wb-hint' }, '把归档好的行驶证 / 登记证按车牌写进天源底稿「车辆」科目的「权证索引」列。天源没有开放上传接口，这里驱动本机浏览器真实操作：自动打开底稿页、拿编辑锁、逐份上传、最后一次性保存。两个 ID 在底稿网址里：/ty/operation/<项目ID>/<单位ID>/asset-based-approach/draft。'),
             h('div', { className: 'wb-grid' },
               h(Field, { label: '天源项目 ID' }, h(Inp, { value: tyPid, placeholder: '190537848061952', onChange: e => setTyPid(e.target.value.trim()) })),
               h(Field, { label: '被评估单位 ID' }, h(Inp, { value: tyCid, placeholder: '190537850159200', onChange: e => setTyCid(e.target.value.trim()) }))),
@@ -8351,7 +8351,7 @@ window.__ModuleLoader__.load({
           h('div', { className: 'wb-row', style: { gap: '10px', flexWrap: 'wrap' } },
             h(Field, { label: '项目 ID（天源数字 ID）' }, h(Inp, { value: projectId, onChange: e => setProj(e.target.value), placeholder: '纯数字' })),
             h(Field, { label: '公司 ID（被评估单位）' }, h(Inp, { value: companyId, onChange: e => setComp(e.target.value), placeholder: '纯数字' }))),
-          h('div', { style: { fontSize: '12px', color: '#888', margin: '6px 0' } }, '分组来自线上 group/list；所有读写都在你已登录的 Chrome · 天源页面里同源执行，不覆盖导入、不走整包导入。'),
+          h('div', { style: { fontSize: '12px', color: '#888', margin: '6px 0' } }, '分组来自线上 group/list；所有读写都在你已登录的浏览器 · 天源页面里同源执行，不覆盖导入、不走整包导入。'),
           groups && h(Table, {
             cols: ['序号', '分组名', '类型', '分组 ID', ''],
             rows: groups.map((g, i) => h('tr', { key: g.id, className: String(g.id) === String(groupId) ? 'wb-sel' : '', onClick: () => pickGroup(g), style: { cursor: 'pointer' } },
@@ -10174,7 +10174,7 @@ window.__ModuleLoader__.load({
         } }, '重置参数'));
     }
 
-    const DT_REV = 'rev25';
+    const DT_REV = 'rev27';
     // 数据工具的统一取数：宿主未注册该路由时会返回纯文本 "not found"，
     // 直接 r.json() 会抛 Unexpected token 'o'。这里把非 JSON 响应转成可读错误，
     // 页面显示「宿主路由未就绪」而不是一句 JSON 解析异常。
@@ -10536,7 +10536,7 @@ window.__ModuleLoader__.load({
       const [screenshot, setScreenshot] = useState(aSaved.screenshot === true);
       // 等价工具箱 anjukePropertyAutoOpenResult（默认 true）
       const [autoOpenResult, setAutoOpenResult] = useState(aSaved.autoOpenResult !== false);
-      // 抓取引擎：opencli = 复用用户已登录的真实 Chrome（默认，最不易触发验证码）；
+      // 抓取引擎：opencli = 复用用户已登录的真实浏览器（默认，最不易触发验证码）；
       // playwright = 早期实现，起一个独立的受控浏览器（新身份，容易被安居客判爬虫）
       const [browserEngine, setBrowserEngine] = useState(aSaved.browserEngine === 'playwright' ? 'playwright' : 'opencli');
       const [outputDir, setOutputDir] = useState(aSaved.outputDir || '');
@@ -10630,7 +10630,7 @@ window.__ModuleLoader__.load({
       };
 
       return h('div', { style: { display: 'grid', gap: 14, marginTop: 8 } },
-        h('div', { className: 'wb-alert', style: { fontSize: 12 } }, '通过本机 Playwright + Chrome 打开安居客页面采集出售/租赁案例；首次运行会启动受控浏览器，如遇验证码请在弹出的浏览器窗口中人工完成。列表页须为带明确区域条件的出售/租赁列表（如 https://hz.sydc.anjuke.com/sp-shou/xihu/）。'),
+        h('div', { className: 'wb-alert', style: { fontSize: 12 } }, '通过本机 Playwright + 浏览器打开安居客页面采集出售/租赁案例；首次运行会启动受控浏览器，如遇验证码请在弹出的浏览器窗口中人工完成。列表页须为带明确区域条件的出售/租赁列表（如 https://hz.sydc.anjuke.com/sp-shou/xihu/）。'),
         h('label', { className: 'wb-label' }, '来源 URL（列表页或详情页）',
           h('div', { style: { display: 'flex', gap: 8 } },
             h('input', { className: 'wb-input', style: { flex: 1 }, value: sourceUrl, placeholder: '例如 https://hz.sydc.anjuke.com/sp-shou/xihu/ 或某案例详情页', onChange: e => setSourceUrl(e.target.value) }),
@@ -10652,9 +10652,9 @@ window.__ModuleLoader__.load({
             h('input', { className: 'wb-input', style: { width: 90 }, inputMode: 'numeric', value: maxCases, onChange: e => setMaxCases(e.target.value.replace(/\D/g, '')) })),
           h('label', { className: 'wb-label', style: { flex: '1 1 200px' } }, '关键词过滤（可选）',
             h('input', { className: 'wb-input', style: { width: '100%' }, value: keyword, maxLength: 60, onChange: e => setKeyword(e.target.value) }))),
-        h('label', { className: 'wb-label', style: { maxWidth: 320 }, title: 'opencli 直接驱动你已登录的真实 Chrome，无需另开浏览器；Playwright 会启动一个独立的受控浏览器' }, '抓取引擎',
+        h('label', { className: 'wb-label', style: { maxWidth: 320 }, title: 'opencli 直接驱动你已登录的真实浏览器，无需另开浏览器；Playwright 会启动一个独立的受控浏览器' }, '抓取引擎',
           h('select', { className: 'wb-select', value: browserEngine, onChange: e => setBrowserEngine(e.target.value) },
-            h('option', { value: 'opencli' }, 'opencli（真实 Chrome，推荐）'),
+            h('option', { value: 'opencli' }, 'opencli（真实浏览器，推荐）'),
             h('option', { value: 'playwright' }, '内置浏览器（Playwright）'))),
         h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap', alignItems: 'center' } },
           h('label', { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12, cursor: 'pointer' }, title: '遇到验证码时轮询等待人工完成后继续，而不是直接判失败' },
@@ -11069,7 +11069,7 @@ window.__ModuleLoader__.load({
       };
 
       return h('div', { style: { display: 'grid', gap: 14, marginTop: 8 } },
-        h('div', { className: 'wb-alert', style: { fontSize: 12 } }, '通过 opencli 驱动你已登录的 Chrome 读取司法拍卖列表并逐条核验成交详情；如出现滑块/登录请在弹出的浏览器窗口完成（5 分钟窗口）。'),
+        h('div', { className: 'wb-alert', style: { fontSize: 12 } }, '通过 opencli 驱动你已登录的浏览器读取司法拍卖列表并逐条核验成交详情；如出现滑块/登录请在弹出的浏览器窗口完成（5 分钟窗口）。'),
         h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'flex-end' } },
           h(DtRegionSelects, { catalog, region, setRegion }),
           h('label', { className: 'wb-label' }, '列表入口',
@@ -11112,7 +11112,7 @@ window.__ModuleLoader__.load({
             onApply: applyAuctionDefaults,
             toast,
           }),
-          busy ? h('span', { className: 'wb-hint', style: { alignSelf: 'center' } }, '遇到滑块/登录请在 Chrome 完成后自动继续') : null),
+          busy ? h('span', { className: 'wb-hint', style: { alignSelf: 'center' } }, '遇到滑块/登录请在浏览器完成后自动继续') : null),
         h(DtHistoryPanel, { kind: 'auction', directory: (task && task.result && task.result.outputDirectory) || outputDir.trim(), toast, onRerun: runHistory }),
         h('div', { className: 'wb-card', style: { padding: 12, background: 'var(--wb-surface-2)' } },
           h('h3', { style: { margin: '0 0 6px', fontSize: 13 } }, '当前任务进度与结果'),
@@ -11315,7 +11315,7 @@ window.__ModuleLoader__.load({
             onApply: applyLeaseDefaults,
             toast,
           }),
-          busy ? h('span', { className: 'wb-hint', style: { alignSelf: 'center' } }, '遇到滑块/登录请在 Chrome 完成后自动继续') : null),
+          busy ? h('span', { className: 'wb-hint', style: { alignSelf: 'center' } }, '遇到滑块/登录请在浏览器完成后自动继续') : null),
         h('div', { className: 'wb-card', style: { padding: 12, background: 'var(--wb-surface-2)' } },
           h('h3', { style: { margin: '0 0 6px', fontSize: 13 } }, '当前任务进度与结果'),
           h(DataToolsProgress, { task, onOpen: resultButtons })),
@@ -12310,7 +12310,7 @@ window.__ModuleLoader__.load({
             stepsBar,
             error ? h('div', { className: 'wb-alert danger' },
               h('div', { className: 't' }, error),
-              h('div', { className: 'b' }, '登录态由你自己的 Chrome 提供（不复制、不导出 Cookie）。在浏览器里登录天源之后，点左边「线上版本」右侧的「刷新」即可重新读取；改动了公司或报告类型也会自动重读。')) : null,
+              h('div', { className: 'b' }, '登录态由你自己的浏览器提供（不复制、不导出 Cookie）。在浏览器里登录天源之后，点左边「线上版本」右侧的「刷新」即可重新读取；改动了公司或报告类型也会自动重读。')) : null,
             uploadBar,
             sumCard,
             result ? h('div', { className: 'wb-sec' },
@@ -12608,7 +12608,7 @@ window.__ModuleLoader__.load({
         h('div', { style: { border: '1px solid var(--dsw-alias-border-l1,#ddd)', borderRadius: 8, padding: 8 } },
           h('div', { className: 'wb-label' }, 'CLI 绑定（tycpv）'),
           h('div', null, cliLine),
-          h('div', { className: 'wb-hint', style: { marginTop: 4 } }, 'MCP 与 CLI 凭据相互独立；项目同步与导出走 CLI/MCP，网页表单类操作走 opencli 驱动你自己的 Chrome。'))));
+          h('div', { className: 'wb-hint', style: { marginTop: 4 } }, 'MCP 与 CLI 凭据相互独立；项目同步与导出走 CLI/MCP，网页表单类操作走 opencli 驱动你自己的浏览器。'))));
     }
     // ---------- 助手（第四个模块）：工作台内的浮动对话窗 ----------
     // 为什么不用右侧栏的 sidechat：工作台是 main slot 里的一个 keyed 主面板，

@@ -1,6 +1,6 @@
 // 天源报告原生导出 · 真实浏览器（opencli / Browser Bridge）驱动引擎
 //
-// 走 opencli 的 Browser Bridge，直接跑在用户日常使用的 Chrome profile 里，
+// 走 opencli 的 Browser Bridge，直接跑在用户日常使用的浏览器 profile 里，
 // 天然共享登录态，不需要额外登录，也不需要安装/启动第二个浏览器。
 //
 // 复用：数据工具（dsh-data-tools）里阿里拍卖模块验证过的同一条 opencli 通道。
@@ -75,12 +75,12 @@ export async function evalInPage(expr, { timeout = 180000, bin } = {}) {
 
 /**
  * 确保会话已绑定到用户真实浏览器。
- * 绑定失败通常意味着：Chrome 没开、或 OpenCLI 扩展未启用。
+ * 绑定失败通常意味着：浏览器没开、或 OpenCLI 扩展未启用。
  */
 export async function ensureBound({ bin } = {}) {
   // 只探测会话是否已有可用页面；不调用 bind。
   // bind 会把会话绑到用户"当前活跃标签页"，等于劫持用户正在看的页面；
-  // 这里改用 open 在同一个 Chrome profile 里开一个我们自己拥有的标签页，
+  // 这里改用 open 在同一个浏览器 profile 里开一个我们自己拥有的标签页，
   // 既共享登录态（cookie 同 profile），又不打扰用户当前在工作台页面上的操作。
   const st = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin });
   if (st.code === 0 && /^https?:\/\//.test(String(st.stdout || '').trim())) {
@@ -116,7 +116,7 @@ export async function openTyHost(projectId, { bin } = {}) {
       const raw = String(o.stdout || o.stderr || '').trim();
       if (isBridgeDown(raw) || o.code === -2) {
         const err = new Error('BRIDGE_DISCONNECTED');
-        err.detail = '连不上浏览器：请确认 Chrome 正在运行，并且 OpenCLI 扩展是启用状态（chrome://extensions）。启用后再点「重新检测」。';
+        err.detail = '连不上浏览器：请确认你的浏览器正在运行，并且 OpenCLI 扩展是启用状态（浏览器扩展管理页）。启用后再点「重新检测」。';
         throw err;
       }
       const err = new Error('OPEN_FAILED');
@@ -149,14 +149,14 @@ async function closeOwnedTab(pageId, { bin } = {}) {
   }
 }
 
-// 识别 opencli 的"扩展未连接"：这种情况重试没用，要让用户去开 Chrome / 启用扩展
+// 识别 opencli 的"扩展未连接"：这种情况重试没用，要让用户去开浏览器 / 启用扩展
 function isBridgeDown(text) {
   const t = String(text || '');
   return /Browser Bridge extension not connected|extension is not connected|Extension: not connected|not connected yet/i.test(t);
 }
 
 // ---------------- 桥接自愈 ----------------
-// 实测：Chrome 的 MV3 service worker 会被回收，扩展随之与 daemon 断开。
+// 实测：浏览器的 MV3 service worker 会被回收，扩展随之与 daemon 断开。
 // 此时 `opencli daemon restart` 能让扩展在 1~2 秒内自动重连（实测 1.2s）。
 // 所以遇到 BRIDGE_DISCONNECTED 先自动重启一次 daemon 再重试，仍失败才报给用户。
 const RECOVER_COOLDOWN_MS = 15000;   // 两次自愈之间至少间隔，避免并发调用打群架
@@ -220,7 +220,7 @@ async function withBridgeRecovery(fn, { bin, onLog } = {}) {
     if (!rec.ok) {
       const err = new Error('BRIDGE_DISCONNECTED');
       err.detail = '连不上浏览器扩展（自动重连也没成功）：' + (rec.detail || '') +
-        '。请确认 Chrome 正在运行、OpenCLI 扩展已启用，然后点「重新检测」。';
+        '。请确认你的浏览器正在运行、OpenCLI 扩展已启用，然后点「重新检测」。';
       throw err;
     }
     log('已重连（' + Math.round((rec.ms || 0) / 100) / 10 + 's），继续…');

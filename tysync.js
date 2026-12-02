@@ -4,7 +4,7 @@
 // 新建项目与基本信息/客户/被评估单位/合同四组写入只在网页表单里。
 //
 // 驱动方式（2026-11-23 起统一）：只走 opencli Browser Bridge，直接操作用户自己
-// 已登录天源的 Chrome。此前还有 ego 独立窗口与 agent-browser-cli(Edge) 两条通道，
+// 已登录天源的浏览器。此前还有 ego 独立窗口与 agent-browser-cli(Edge) 两条通道，
 // 都要单独登录或装第二套插件，已全部移除。
 //
 // 实现要点：import opencli 自带的 BrowserBridge，拿 IPage 后包一层 cdp(method, params)
@@ -805,7 +805,7 @@ export async function openSyncSpace() {
     const url = await opened.page.evaluate('location.href');
     const logged = String(url).indexOf('auth.zhrdc.net') < 0;
     return { ok: true, loggedIn: logged, url: String(url), engine: 'opencli',
-      msg: logged ? '已连接你的 Chrome，天源登录态正常' : '你的 Chrome 里还没有登录天源' };
+      msg: logged ? '已连接你的浏览器，天源登录态正常' : '你的浏览器里还没有登录天源' };
   } catch (e) {
     const m = String((e && e.message) || e);
     return { ok: false, loggedIn: false, code: /没找到 opencli/.test(m) ? 'NO_OPENCLI' : 'BRIDGE_DOWN', msg: m, engine: 'opencli' };

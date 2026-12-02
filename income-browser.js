@@ -2,7 +2,7 @@
 //
 // 为什么单独一个模块：
 //   - 所有 /ty/api/assignment_draft/income/* 都是同源 fetch，凭 HttpOnly cookie 自动带票，
-//     Node 直连拿不到票，必须在「用户已登录的 Chrome · 天源收益法页面」里执行。
+//     Node 直连拿不到票，必须在「用户已登录的浏览器 · 天源收益法页面」里执行。
 //   - 复用 report-browser.js 已上生产验证的同一条 opencli Browser Bridge 通道，
 //     不重造浏览器驱动，也不引入新依赖。
 //   - 纯协议逻辑（树序列化 / 历史值写入 / 聚合修复）放在 income-draft.js，注入时剥 export 前缀。
@@ -231,7 +231,7 @@ export async function runIncomeCommand({ command, projectId, companyId, groupId,
   }
   const href = String(location.stdout || '').trim();
   if (href.indexOf('auth.zhrdc.net') >= 0) {
-    const e = new Error('浏览器被重定向到天源登录页，请先在 Chrome 登录天源');
+    const e = new Error('浏览器被重定向到天源登录页，请先在浏览器登录天源');
     e.code = 'NOT_LOGGED_IN';
     throw e;
   }

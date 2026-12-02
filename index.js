@@ -628,7 +628,7 @@ function toolboxRulesFromReportFormat(cfg) {
 // 用户明确要求「原通道先不动，增加新通道作为用户选项」：浏览器通道的
 // companies/probe/export 三兄弟一行不改，这里另起 /ty/mcp/* 一套，
 // 数据源换成 MCP（get_project_companies / get_report_generation_list /
-// export_report_word），完全不碰 opencli / Chrome。refresh（生成新版本）
+// export_report_word），完全不碰 opencli / 浏览器。refresh（生成新版本）
 // 在 MCP 侧没有对应入口，故本通道只支持 current 模式。
 
 /** MCP：列出项目下公司 + 各家可导出的文档类型（与 rb.listCompanies 同构，仅数据源不同）。 */
@@ -808,9 +808,9 @@ function explainBrowserError(e) {
   const detail = (e && e.detail) ? String(e.detail).slice(0, 160) : '';
   const tail = detail ? '（' + detail + '）' : '';
   if (code === 'NOT_LOGGED_IN') {
-    return '浏览器里的天源登录态读不到' + tail + '：请先在 Chrome 打开天源并确认已登录，再点「刷新」重读。';
+    return '浏览器里的天源登录态读不到' + tail + '：请先在浏览器打开天源并确认已登录，再点「刷新」重读。';
   }
-  if (code === 'BRIDGE_DISCONNECTED') return '连不上浏览器扩展（自动重连也失败了）：请确认 Chrome 正在运行、OpenCLI 扩展已启用，然后点「刷新」重试。';
+  if (code === 'BRIDGE_DISCONNECTED') return '连不上浏览器扩展（自动重连也失败了）：请确认你的浏览器正在运行、OpenCLI 扩展已启用，然后点「刷新」重试。';
   if (code === 'NO_OPENCLI') return '没找到 opencli（浏览器通道）：请安装 opencli，或在「设置」里配置宿主侧的 tk/sid 登录。';
   return '';
 }
@@ -3237,7 +3237,7 @@ export function apply(ctx) {
     },
     {
       // 同步到线上（真填表）：把工作台项目按四组页签填进天源网页表单，新建 / 更新两条路径。
-      // 走 opencli 驱动用户自己的 Chrome，复用其天源登录态；
+      // 走 opencli 驱动用户自己的浏览器，复用其天源登录态；
       // 保存接口永远 HTTP 200，引擎靠保存后回读判断成败，失败原因进 mismatches。
       path: PREFIX + '/ty/sync', methods: ['POST'], fetch: async (req) => {
         const g = globalThis;
@@ -3250,7 +3250,7 @@ export function apply(ctx) {
           const fieldCount = data.tabs.reduce((n, t) => n + t.fields.length, 0);
           if (!fieldCount) return json({ ok: false, code: 'EMPTY', msg: '这个项目还没有可同步的字段' }, 400);
           g.__dshWorkbenchTySyncBusy = true;
-          // 单一通道：opencli 驱动用户自己的 Chrome（登录态天然可用）。
+          // 单一通道：opencli 驱动用户自己的浏览器（登录态天然可用）。
           const r = await tySyncRun(data, { timeoutMs: 300000 });
           return json({ ...r, engine: 'opencli', mode: data.mode, fieldCount, headerWarnings: data.warnings });
         } catch (e) {
