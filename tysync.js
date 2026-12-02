@@ -48,6 +48,31 @@ async function loadBrowserBridge() {
   return mod;
 }
 
+/** 动态加载 opencli 的 profile 模块（含 alias→contextId 解析），避免硬依赖内部路径。 */
+async function loadProfileModule() {
+  const root = resolveOpencliRoot();
+  if (!root) throw new Error('没找到 opencli（可用环境变量 DSH_OPENCLI_ROOT 指定包根目录）');
+  const entry = join(root, 'dist', 'src', 'browser', 'profile.js');
+  if (!existsSync(entry)) return null; // 老版本 opencli 没有 profile 机制，降级为不指定
+  const mod = await import(pathToFileURL(entry).href);
+  if (!mod || typeof mod.resolveProfileSelection !== 'function') return null;
+  return mod;
+}
+
+/**
+ * 把工作台 browserProfile 配置映射为 connect() 的路由参数。
+ * 与 opencli CLI 的 `--profile` 语义完全一致：
+ *  - 有值 → resolveProfileSelection 做 alias→contextId 解析，显式硬 pin（contextId）；
+ *  - 空值 → 返回 {}，由 connect 内部用 defaultContextId（preferred）仲裁。
+ */
+async function profileConnectParams(profile) {
+  const p = profile == null ? '' : String(profile).trim();
+  const mod = await loadProfileModule();
+  if (!p || !mod) return {};
+  const selection = mod.resolveProfileSelection(p);
+  return (mod.profileRouteParams && mod.profileRouteParams(selection)) || {};
+}
+
 /** 只取有值的字段，空值一律不写（避免把线上已有内容清空）。 */
 function val(v) {
   const s = v == null ? '' : String(v).trim();
@@ -732,7 +757,7 @@ async function openSyncPage(opts) {
   const o = opts || {};
   const { BrowserBridge } = await loadBrowserBridge();
   const bridge = new BrowserBridge();
-  const page = await bridge.connect({ session: o.session || 'dsh-sync' });
+  const page = await bridge.connect({ session: o.session || 'dsh-sync', ...(await profileConnectParams(o.profile)) });
   // 切到天源：已有天源标签就复用（page.goto 会在当前租约页里导航）
   await page.goto('https://ty.zhrdc.net/project/my');
   return { bridge, page };
@@ -797,10 +822,11 @@ export async function runSync(data, opts) {
  * 只检查登录态，不写任何数据。
  * 供「同步通道体检」用：打开天源首页，看是否被重定向到统一认证。
  */
-export async function openSyncSpace() {
+export async function openSyncSpace(opts) {
+  const o = opts || {};
   let bridge = null;
   try {
-    const opened = await openSyncPage({});
+    const opened = await openSyncPage(o);
     bridge = opened.bridge;
     const url = await opened.page.evaluate('location.href');
     const logged = String(url).indexOf('auth.zhrdc.net') < 0;

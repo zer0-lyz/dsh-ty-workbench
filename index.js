@@ -713,7 +713,7 @@ async function captureOnlineFullNodes({ projectId, companyId, reportType, docume
   const ids = collectContentItemIds(document);
   if (!ids.length) throw new Error('线上节点里没有可抓取正文的内容节点');
   if (ids.length > MAX_FULL_ITEMS) throw new Error('内容节点数量超过上限（' + ids.length + '），完整版快照未保存');
-  await rb.openTyHost(projectId);
+  await rb.openTyHost(projectId, await browserOpts());
   const items = [];
   for (let i = 0; i < ids.length; i += FULL_CONTENT_CHUNK) {
     const chunk = ids.slice(i, i + FULL_CONTENT_CHUNK);
@@ -742,6 +742,16 @@ async function captureOnlineFullNodes({ projectId, companyId, reportType, docume
  */
 function hasHostSession() { return tySession.hasSession(); }
 
+/** 读取用户配置的浏览器标识（opencli profile alias/contextId）；未配置返回 undefined。 */
+async function currentBrowserProfile() {
+  try { return (await store.config()).browserProfile; } catch (e) { return undefined; }
+}
+
+/** 组装浏览器通道调用所需的 profile 选项（合并调用方额外选项）。 */
+async function browserOpts(extra) {
+  return { profile: await currentBrowserProfile(), ...(extra || {}) };
+}
+
 /** 报告列表：优先宿主 Cookie，没有会话就走浏览器。 */
 async function liveListReports(projectId) {
   if (hasHostSession()) {
@@ -753,7 +763,7 @@ async function liveListReports(projectId) {
       tySession.clearSession();
     }
   }
-  const rows = await rb.listReports(String(projectId));
+  const rows = await rb.listReports(String(projectId), await browserOpts());
   return rows.map(r => ({
     ...r,
     version: Number(r.version) || 0,
@@ -774,7 +784,7 @@ async function liveBuildReport(projectId, companyId, reportType) {
       tySession.clearSession();
     }
   }
-  return rb.buildReport(String(projectId), String(companyId), Number(reportType));
+  return rb.buildReport(String(projectId), String(companyId), Number(reportType), await browserOpts());
 }
 
 /** 下载附件原始字节：rb 返回 base64，宿主 cookie 返回 Buffer，这里统一成 Buffer。 */
@@ -790,7 +800,7 @@ async function liveDownloadDocx(attachId) {
       tySession.clearSession();
     }
   }
-  const out = await rb.downloadAttachment(String(attachId));
+  const out = await rb.downloadAttachment(String(attachId), await browserOpts());
   const buf = Buffer.from(out.base64, 'base64');
   const chk = await tySession.validateDocx(buf);
   if (!chk.ok) throw new Error('下载文件校验失败：' + chk.reason);
@@ -2810,7 +2820,7 @@ export function apply(ctx) {
           let via = 'browser';
           let typesKnown = true;
           try {
-            const rows = await rb.listCompanyTypes(String(projectId));
+            const rows = await rb.listCompanyTypes(String(projectId), await browserOpts());
             companies = rows.map(c => ({
               id: String(c.id),
               name: String(c.name || ''),
@@ -3183,6 +3193,7 @@ export function apply(ctx) {
             rows: body.rows,
             fixRoot: body.fixRoot,
             confirm: body.confirm,
+            ...(await browserOpts()),
           });
           return json({ ok: true, result });
         } catch (e) {
@@ -3251,7 +3262,7 @@ export function apply(ctx) {
           if (!fieldCount) return json({ ok: false, code: 'EMPTY', msg: '这个项目还没有可同步的字段' }, 400);
           g.__dshWorkbenchTySyncBusy = true;
           // 单一通道：opencli 驱动用户自己的浏览器（登录态天然可用）。
-          const r = await tySyncRun(data, { timeoutMs: 300000 });
+          const r = await tySyncRun(data, { timeoutMs: 300000, ...(await browserOpts()) });
           return json({ ...r, engine: 'opencli', mode: data.mode, fieldCount, headerWarnings: data.warnings });
         } catch (e) {
           return json({ ok: false, code: 'SYNC_FAIL', msg: String(e.message || e) }, 500);
@@ -3268,7 +3279,7 @@ export function apply(ctx) {
       // 同步通道体检：打开天源首页看登录态。只读，不写任何数据。
       path: PREFIX + '/ty/sync/login', methods: ['GET', 'HEAD', 'POST'], fetch: async () => {
         try {
-          const r = await openSyncSpace().catch((e) => ({ ok: false, msg: String(e.message || e) }));
+          const r = await openSyncSpace(await browserOpts()).catch((e) => ({ ok: false, msg: String(e.message || e) }));
           return json({
             ok: true,
             engine: 'opencli',
@@ -3315,7 +3326,7 @@ export function apply(ctx) {
             const projectId = u.searchParams.get('projectId');
             if (!/^\d+$/.test(String(projectId || ''))) return json({ ok: false, error: 'projectId 必须为数字' }, 400);
             if (!rb.resolveOpencliBin()) return json({ ok: false, code: 'NO_OPENCLI', error: '未找到 opencli（你的浏览器通道）' }, 503);
-            const companies = await rb.listCompanies(projectId);
+            const companies = await rb.listCompanies(projectId, await browserOpts());
             return json({ ok: true, companies, engine: 'browser' });
           } catch (e) {
             const code = e && e.message === 'NOT_LOGGED_IN' ? 'NOT_LOGGED_IN'
@@ -3352,7 +3363,7 @@ export function apply(ctx) {
             if (!/^\d+$/.test(String(projectId || ''))) return json({ ok: false, error: 'projectId 必须为数字' }, 400);
             if (!rb.resolveOpencliBin()) return json({ ok: true, logged: false, code: 'NO_OPENCLI', error: '未找到 opencli（你的浏览器通道）', engine: 'browser' });
             try {
-              const reports = await rb.listReports(projectId);
+              const reports = await rb.listReports(projectId, await browserOpts());
               return json({ ok: true, logged: true, reports, engine: 'browser' });
             } catch (e) {
               const code = e && e.message === 'NOT_LOGGED_IN' ? 'NOT_LOGGED_IN'
@@ -3405,6 +3416,7 @@ export function apply(ctx) {
                 }
                 const r = await rb.exportReports({
                   projectId, items: normItems,
+                  ...(await browserOpts()),
                   onLog: (m) => { const cur = exportProgress.get(jobId); if (cur) setProg({ ...cur, at: Date.now(), logs: [...(cur.logs || []), m].slice(-200) }); },
                 });
                 if (!r || !r.ok) {
@@ -4433,7 +4445,10 @@ export function apply(ctx) {
         try {
           if (req.method === 'GET' || req.method === 'HEAD') return json(await store.info());
           const b = await req.json().catch(() => ({}));
-          const r = b.projectsDir != null ? await store.setProjectsDir(b.projectsDir) : await store.setDir(b.dir);
+          let r;
+          if (b.browserProfile !== undefined) r = await store.setBrowserProfile(b.browserProfile);
+          else if (b.projectsDir != null) r = await store.setProjectsDir(b.projectsDir);
+          else r = await store.setDir(b.dir);
           return json({ ...(await store.info()), ...r }, r.ok ? 200 : 400);
         } catch (e) { return json({ error: String(e.message || e) }, 500); }
       },

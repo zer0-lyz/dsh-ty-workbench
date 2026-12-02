@@ -66,7 +66,14 @@ export async function config() {
     source: cfgDir ? 'config' : (envDir ? 'env' : 'default'),
     projectsDir: cfgProjects || envProjects || DEFAULT_PROJECTS_DIR,
     projectsSource: cfgProjects ? 'config' : (envProjects ? 'env' : 'default'),
+    browserProfile: normalizeBrowserProfile(j && j.browserProfile),
   };
+}
+
+/** 浏览器标识（opencli profile 的 alias 或 contextId）；空串/未设 = 不指定。 */
+function normalizeBrowserProfile(v) {
+  const s = String(v == null ? '' : v).trim();
+  return s || undefined;
 }
 
 async function writeConfig(patch) {
@@ -90,7 +97,7 @@ async function ensureDir(dir) {
 
 /** 目录信息（给「设置」页显示）；顺带把目录建出来，避免用户第一次写盘才发现路径不存在 */
 export async function info() {
-  const { dir, source, projectsDir, projectsSource } = await config();
+  const { dir, source, projectsDir, projectsSource, browserProfile } = await config();
   const file = dataPath(dir);
   let exists = false, savedAt = null, bytes = 0, dirExists = false, error = '';
   try {
@@ -113,6 +120,7 @@ export async function info() {
   return {
     ok: !error, dir, source, defaultDir: DEFAULT_DIR, file, dirExists, exists, bytes, savedAt, error,
     projectsDir, projectsSource, defaultProjectsDir: DEFAULT_PROJECTS_DIR, projectsDirExists, projectsError,
+    browserProfile,
   };
 }
 
@@ -140,6 +148,28 @@ export async function setDir(dir) {
     return { ok: false, error: '保存配置失败：' + (e.message || e) };
   }
   return { ok: true, dir: next, prevDir: prev, migrated, file: dataPath(next) };
+}
+
+/**
+ * 设置浏览器标识（opencli profile 的 alias 或 contextId）。
+ * 传空串/null 清除（回到「不指定」，由 opencli 用 defaultContextId 或活动连接仲裁）。
+ */
+export async function setBrowserProfile(profile) {
+  const v = normalizeBrowserProfile(profile);
+  try {
+    if (v) await writeConfig({ browserProfile: v });
+    else {
+      const cur = await readConfigFile();
+      const next = { ...cur };
+      delete next.browserProfile;
+      next.at = new Date().toISOString();
+      await mkdir(dirname(configFile()), { recursive: true });
+      await writeFile(configFile(), JSON.stringify(next, null, 2), 'utf8');
+    }
+    return { ok: true, browserProfile: v };
+  } catch (e) {
+    return { ok: false, error: '保存浏览器配置失败：' + (e.message || e) };
+  }
 }
 
 /** 切换「本地项目文件夹」的根目录（归档库不动） */
@@ -320,7 +350,7 @@ export async function openProjectFolder(year, name, create) {
 
 export default {
   DATA_FILE, DEFAULT_DIR, DEFAULT_PROJECTS_DIR,
-  config, info, setDir, setProjectsDir,
+  config, info, setDir, setProjectsDir, setBrowserProfile,
   readState, writeState, openDir, openProjectsDir,
   projectFolderName, projectRoots, findProjectDir, projectDir, projectFolder, openProjectFolder,
   describeFolder,

@@ -33,12 +33,14 @@ const INCOME_PATH = '/ty/operation';
 const READ_COMMANDS = new Set(['groups', 'config', 'predict', 'verify']);
 const WRITE_COMMANDS = new Set(['seed', 'history', 'fix-root']);
 
-function runOpencli(args, { timeout = 60000, bin } = {}) {
+function runOpencli(args, { timeout = 60000, bin, profile } = {}) {
   return new Promise((resolve) => {
     const exe = bin || resolveOpencliBin();
     if (!exe) { resolve({ code: -1, stdout: '', stderr: 'OPENCLI_NOT_FOUND' }); return; }
+    const argv = Array.isArray(args) ? [...args] : [];
+    if (profile && argv[0] === 'browser') argv.splice(0, 0, '--profile', String(profile));
     let child;
-    try { const invocation = opencliInvocation(exe, args); child = spawn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) }); }
+    try { const invocation = opencliInvocation(exe, argv); child = spawn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) }); }
     catch (e) { resolve({ code: -1, stdout: '', stderr: String(e && e.message || e) }); return; }
     let stdout = '', stderr = '', settled = false;
     const done = (r) => { if (!settled) { settled = true; clearTimeout(timer); resolve(r); } };
@@ -190,7 +192,7 @@ function buildExpr({ command, projectId, companyId, groupId, names, rows, fixRoo
  * 在用户已登录的天源收益法页面里执行一条命令。
  * @returns {Promise<object>} 页面返回的 JSON（已解包）
  */
-export async function runIncomeCommand({ command, projectId, companyId, groupId, names, rows, fixRoot, confirm }) {
+export async function runIncomeCommand({ command, projectId, companyId, groupId, names, rows, fixRoot, confirm, profile }) {
   if (!READ_COMMANDS.has(command) && !WRITE_COMMANDS.has(command)) throw new Error('不支持的命令：' + command);
   if (WRITE_COMMANDS.has(command) && confirm !== true) {
     const e = new Error('写操作需要显式确认（confirm=true）');
@@ -210,20 +212,20 @@ export async function runIncomeCommand({ command, projectId, companyId, groupId,
 
   // 确保会话指向本项目/公司的收益法页面（复用页面登录态，不打扰用户当前标签页）
   const target = `${TY_ORIGIN}${INCOME_PATH}/${projectId}/${companyId}/income-approach`;
-  const cur = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin });
+  const cur = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin, profile });
   const curUrl = String(cur.stdout || '').trim().split('\n')[0] || '';
   if (!curUrl.startsWith(`${TY_ORIGIN}${INCOME_PATH}/${projectId}/${companyId}`)) {
-    const o = await runOpencli(['browser', SESSION, 'open', target], { timeout: 30000, bin });
+    const o = await runOpencli(['browser', SESSION, 'open', target], { timeout: 30000, bin, profile });
     if (o.code !== 0) {
       const raw = String(o.stdout || o.stderr || '').trim();
       const e = new Error('打开天源页面失败：' + raw.slice(0, 240));
       e.code = /extension/i.test(raw) ? 'BRIDGE_DISCONNECTED' : 'OPEN_FAILED';
       throw e;
     }
-    await runOpencli(['browser', SESSION, 'wait', 'time', '1'], { timeout: 15000, bin });
+    await runOpencli(['browser', SESSION, 'wait', 'time', '1'], { timeout: 15000, bin, profile });
   }
 
-  const location = await runOpencli(['browser', SESSION, 'eval', 'location.href'], { timeout: 30000, bin });
+  const location = await runOpencli(['browser', SESSION, 'eval', 'location.href'], { timeout: 30000, bin, profile });
   if (location.code !== 0) {
     const e = new Error('无法确认页面地址：' + String(location.stderr || location.stdout || '').slice(0, 240));
     e.code = 'EVAL_FAILED';
@@ -243,7 +245,7 @@ export async function runIncomeCommand({ command, projectId, companyId, groupId,
   }
 
   const expr = buildExpr({ command, projectId, companyId, groupId, names, rows, fixRoot });
-  const r = await runOpencli(['browser', SESSION, 'eval', expr], { timeout: 120000, bin });
+  const r = await runOpencli(['browser', SESSION, 'eval', expr], { timeout: 120000, bin, profile });
   const out = String(r.stdout || '').trim();
   if (r.code !== 0) {
     const e = new Error('页面执行失败：' + (out.slice(0, 400) || String(r.stderr || '').slice(0, 400)));

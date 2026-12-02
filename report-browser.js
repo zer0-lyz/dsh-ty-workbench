@@ -20,14 +20,21 @@ const SESSION = 'dsh-report';
 const TY_ORIGIN = 'https://excel.zhrdc.net';
 const TYPE_LABEL = { 1: '评估报告', 2: '评估说明', 3: '长投说明' };
 
-/** 执行一次 opencli 命令，返回 { code, stdout, stderr }。 */
-export function runOpencli(args, { timeout = 60000, bin } = {}) {
+/**
+ * 执行一次 opencli 命令，返回 { code, stdout, stderr }。
+ * profile：浏览器标识（opencli profile 的 alias 或 contextId）。
+ *   opencli 的 `--profile` 是根级 option，必须放在 `browser` 子命令之前才被识别
+ *   （rewriteBrowserArgv 只认 browser 前的 leading root flag）。这里在 spawn 前插入。
+ */
+export function runOpencli(args, { timeout = 60000, bin, profile } = {}) {
   return new Promise((resolve) => {
     const exe = bin || resolveOpencliBin();
     if (!exe) { resolve({ code: -1, stdout: '', stderr: 'OPENCLI_NOT_FOUND' }); return; }
+    const argv = Array.isArray(args) ? [...args] : [];
+    if (profile && argv[0] === 'browser') argv.splice(0, 0, '--profile', String(profile));
     let child;
     try {
-      const invocation = opencliInvocation(exe, args);
+      const invocation = opencliInvocation(exe, argv);
       child = spawn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) });
     } catch (e) {
       resolve({ code: -1, stdout: '', stderr: String(e && e.message || e) });
@@ -62,8 +69,8 @@ function extractJson(text) {
 }
 
 /** 在绑定会话里跑一段页面内 JS，返回字符串结果。 */
-export async function evalInPage(expr, { timeout = 180000, bin } = {}) {
-  const r = await runOpencli(['browser', SESSION, 'eval', expr], { timeout, bin });
+export async function evalInPage(expr, { timeout = 180000, bin, profile } = {}) {
+  const r = await runOpencli(['browser', SESSION, 'eval', expr], { timeout, bin, profile });
   const out = String(r.stdout || '').trim();
   if (r.code !== 0) {
     const err = new Error('OPENCLI_EVAL_FAILED');
@@ -77,12 +84,12 @@ export async function evalInPage(expr, { timeout = 180000, bin } = {}) {
  * 确保会话已绑定到用户真实浏览器。
  * 绑定失败通常意味着：浏览器没开、或 OpenCLI 扩展未启用。
  */
-export async function ensureBound({ bin } = {}) {
+export async function ensureBound({ bin, profile } = {}) {
   // 只探测会话是否已有可用页面；不调用 bind。
   // bind 会把会话绑到用户"当前活跃标签页"，等于劫持用户正在看的页面；
   // 这里改用 open 在同一个浏览器 profile 里开一个我们自己拥有的标签页，
   // 既共享登录态（cookie 同 profile），又不打扰用户当前在工作台页面上的操作。
-  const st = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin });
+  const st = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin, profile });
   if (st.code === 0 && /^https?:\/\//.test(String(st.stdout || '').trim())) {
     return { ok: true, url: String(st.stdout).trim().split('\n')[0], owned: true };
   }
@@ -102,16 +109,16 @@ export async function ensureBound({ bin } = {}) {
 }
 
 /** 打开（或复用）一个天源页面作为 API 调用宿主，并确认没被踢到登录页。 */
-export async function openTyHost(projectId, { bin } = {}) {
+export async function openTyHost(projectId, { bin, profile } = {}) {
   const target = `${TY_ORIGIN}/ty/operation/${projectId}/report`;
-  const cur = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin });
+  const cur = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin, profile });
   const curUrl = String(cur.stdout || '').trim().split('\n')[0] || '';
   let opened = false;
   let openedPage = '';
   if (!curUrl.startsWith(`${TY_ORIGIN}/ty/operation/${projectId}`)) {
     // 用户标签页不能 tab new，改用 open（owned session 会自动开新页）
     opened = true;
-    const o = await runOpencli(['browser', SESSION, 'open', target], { timeout: 30000, bin });
+    const o = await runOpencli(['browser', SESSION, 'open', target], { timeout: 30000, bin, profile });
     if (o.code !== 0) {
       const raw = String(o.stdout || o.stderr || '').trim();
       if (isBridgeDown(raw) || o.code === -2) {
@@ -127,9 +134,9 @@ export async function openTyHost(projectId, { bin } = {}) {
     const oj = extractJson(o.stdout) || {};
     if (oj.page) openedPage = String(oj.page);
     // 等页面就绪
-    await runOpencli(['browser', SESSION, 'wait', 'time', '1'], { timeout: 15000, bin });
+    await runOpencli(['browser', SESSION, 'wait', 'time', '1'], { timeout: 15000, bin, profile });
   }
-  const href = String(await evalInPage('location.href', { timeout: 30000, bin })).trim();
+  const href = String(await evalInPage('location.href', { timeout: 30000, bin, profile })).trim();
   if (href.indexOf('auth.zhrdc.net') >= 0) {
     const err = new Error('NOT_LOGGED_IN');
     err.detail = '浏览器被重定向到天源登录页';
@@ -139,10 +146,10 @@ export async function openTyHost(projectId, { bin } = {}) {
 }
 
 // 关闭本次由 openTyHost 自己开的那个标签页（按 page id 精确关，用户原有标签页绝不动）
-async function closeOwnedTab(pageId, { bin } = {}) {
+async function closeOwnedTab(pageId, { bin, profile } = {}) {
   if (!pageId || !/^[A-F0-9]{8,}$/i.test(String(pageId))) return { closed: 0 };
   try {
-    const c = await runOpencli(['browser', SESSION, 'tab', 'close', String(pageId)], { timeout: 30000, bin });
+    const c = await runOpencli(['browser', SESSION, 'tab', 'close', String(pageId)], { timeout: 30000, bin, profile });
     return { closed: c.code === 0 ? 1 : 0 };
   } catch {
     return { closed: 0 };
@@ -250,13 +257,13 @@ async function prepare(projectId, opts) {
 }
 
 // 关闭本次为此项目打开的所有临时标签页
-export async function releasePages({ bin } = {}) {
+export async function releasePages({ bin, profile } = {}) {
   if (ACTIVE > 0) return { closed: 0, busy: true };   // 导出进行中：不能关
   const pages = PREP.pages.slice();
   PREP = { projectId: '', promise: null, pages: [] };
   let n = 0;
   for (const pg of pages) {
-    const r = await closeOwnedTab(pg, { bin });
+    const r = await closeOwnedTab(pg, { bin, profile });
     if (r.closed) n += 1;
   }
   return { closed: n };
@@ -293,13 +300,13 @@ function pageExpr(body) {
 }
 
 /** 取项目下所有已生成报告（扁平数组）。 */
-export async function listReports(projectId, { bin, prepared, onLog } = {}) {
-  return withBridgeRecovery(() => listReportsOnce(projectId, { bin, prepared }), { bin, onLog });
+export async function listReports(projectId, { bin, prepared, onLog, profile } = {}) {
+  return withBridgeRecovery(() => listReportsOnce(projectId, { bin, prepared, profile }), { bin, onLog });
 }
 
-async function listReportsOnce(projectId, { bin, prepared } = {}) {
+async function listReportsOnce(projectId, { bin, prepared, profile } = {}) {
   // 允许调用方先自行 prepare（避免重复开标签页）；未 prepare 时这里补上
-  if (!prepared) await prepare(projectId, { bin });
+  if (!prepared) await prepare(projectId, { bin, profile });
   const expr = pageExpr(`
     // 自适应分页：第一页满 200 继续翻页，直到拿不满一页或服务端 total 已取满。
     // 只取第一页会漏掉新版本（胡庆余堂这类大项目行数可能超过单页 limit）。
@@ -321,7 +328,7 @@ async function listReportsOnce(projectId, { bin, prepared } = {}) {
       jobState: Number(x.jobState), attachId: x.attachId ? String(x.attachId) : null
     })));
   `);
-  const raw = await evalInPage(expr, { bin });
+  const raw = await evalInPage(expr, { bin, profile });
   const j = extractJson('{"r":' + raw + '}');
   const arr = j ? j.r : null;
   if (!Array.isArray(arr)) {
@@ -337,21 +344,21 @@ async function listReportsOnce(projectId, { bin, prepared } = {}) {
 }
 
 /** 提交生成任务，返回 jobId。 */
-export async function buildReport(projectId, companyId, type, { bin } = {}) {
+export async function buildReport(projectId, companyId, type, { bin, profile } = {}) {
   const expr = pageExpr(`
     const res = await __api("/ty/api/report/build/" + encodeURIComponent(${JSON.stringify(String(projectId))})
       + "/" + encodeURIComponent(${JSON.stringify(String(companyId))})
       + "/" + ${JSON.stringify(String(Number(type)))}, {method:"POST", headers:{"Content-Type":"application/json"}});
     return JSON.stringify(res);
   `);
-  const raw = await evalInPage(expr, { bin, timeout: 120000 });
+  const raw = await evalInPage(expr, { bin, profile, timeout: 120000 });
   const j = extractJson(raw) || {};
   if (j.code !== 200) throw new Error('生成任务提交失败：' + (j.msg || j.code));
   return j.data;
 }
 
 /** 下载附件，返回 { bytes, base64 }。 */
-export async function downloadAttachment(attachId, { bin, timeout = 300000 } = {}) {
+export async function downloadAttachment(attachId, { bin, timeout = 300000, profile } = {}) {
   const expr = pageExpr(`
     const r = await fetch(${JSON.stringify(TY_ORIGIN)} + "/ty/api/attach/" + encodeURIComponent(${JSON.stringify(String(attachId))}) + "/download", {credentials:"include"});
     if (!r.ok) return JSON.stringify({__http: r.status});
@@ -363,7 +370,7 @@ export async function downloadAttachment(attachId, { bin, timeout = 300000 } = {
     for (let i = 0; i < u.length; i += CH) s += String.fromCharCode.apply(null, u.subarray(i, i + CH));
     return JSON.stringify({n: u.length, b64: btoa(s)});
   `);
-  const raw = await evalInPage(expr, { bin, timeout });
+  const raw = await evalInPage(expr, { bin, profile, timeout });
   const j = extractJson(raw) || {};
   if (j.__http) throw new Error('下载失败：HTTP ' + j.__http);
   if (j.__json) throw new Error('下载返回了 JSON：' + j.__json);
@@ -379,16 +386,16 @@ export async function downloadAttachment(attachId, { bin, timeout = 300000 } = {
  * items: [{companyId, companyName, type, mode:'current'|'refresh'}]
  * 返回 { ok, files:[{companyId,companyName,type,version,base64,fileName}], errors:[], logs:[] }
  */
-export async function exportReports({ projectId, items, pollMs = 8000, maxWaitMs = 600000, bin, onLog, onProgress } = {}) {
+export async function exportReports({ projectId, items, pollMs = 8000, maxWaitMs = 600000, bin, onLog, onProgress, profile } = {}) {
   ACTIVE += 1;
   try {
-    return await digestReports({ projectId, items, pollMs, maxWaitMs, bin, onLog, onProgress });
+    return await digestReports({ projectId, items, pollMs, maxWaitMs, bin, onLog, onProgress, profile });
   } finally {
     ACTIVE -= 1;
   }
 }
 
-async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 600000, bin, onLog, onProgress } = {}) {
+async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 600000, bin, onLog, onProgress, profile } = {}) {
   const out = { ok: false, files: [], errors: [], logs: [] };
   const log = (m) => { out.logs.push(m); try { if (onLog) onLog(m); } catch { /* noop */ } };
   // 进度回调：done 只统计「已取回」的项，message 给人看当前在干什么。
@@ -403,13 +410,13 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
   // 只对「准备页面」这一步做桥接自愈：下载/轮询中途重试会重复提交作业，不能整体重跑
   let host;
   try {
-    host = await prepare(projectId, { bin });
+    host = await prepare(projectId, { bin, profile });
   } catch (e) {
     if (e && e.message === 'BRIDGE_DISCONNECTED') {
       const rec = await recoverBridge({ bin });
       if (!rec.ok) throw e;
       log('浏览器扩展断开了，已自动重连，继续导出…');
-      host = await prepare(projectId, { bin });
+      host = await prepare(projectId, { bin, profile });
     } else {
       throw e;
     }
@@ -417,7 +424,7 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
 
   let before;
   try {
-    before = await listReports(projectId, { bin, prepared: true });
+    before = await listReports(projectId, { bin, prepared: true, profile });
   } catch (e) {
     if (e && e.message === 'NOT_LOGGED_IN') {
       const err = new Error('NOT_LOGGED_IN');
@@ -448,7 +455,7 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
     try {
       let target = null;
       if (it.mode === 'refresh') {
-        const jobId = await buildReport(projectId, it.companyId, it.type, { bin });
+        const jobId = await buildReport(projectId, it.companyId, it.type, { bin, profile });
         const baseKey = String(it.companyId) + ':' + Number(it.type);
         const baseVer = baseline.get(baseKey) || 0;
         log(tag + '：任务 ' + jobId + ' 已提交（基线 V' + baseVer + '），等待生成…');
@@ -456,7 +463,7 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
         while (Date.now() - t0 < maxWaitMs) {
           progress(i, tag + '：等待天源生成…');
           await new Promise((r) => setTimeout(r, pollMs));
-          const rows = await listReports(projectId, { bin, prepared: true });
+          const rows = await listReports(projectId, { bin, prepared: true, profile });
           const mine = rows.filter((r) => r.companyId === String(it.companyId) && r.type === Number(it.type)
             && r.version > baseVer && r.attachId && r.jobState === 2);
           if (mine.length) {
@@ -471,7 +478,7 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
         }
         if (!target) throw new Error('等待生成超时（' + Math.round(maxWaitMs / 60000) + ' 分钟）');
       } else {
-        const rows = await listReports(projectId, { bin, prepared: true });
+        const rows = await listReports(projectId, { bin, prepared: true, profile });
         const mine = rows.filter((r) => r.companyId === String(it.companyId) && r.type === Number(it.type)
           && r.attachId && r.jobState === 2);
         if (!mine.length) throw new Error('没有已生成的' + label + '（可能从未生成，请改用「生成新版本」）');
@@ -481,7 +488,7 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
 
       progress(i, tag + '：下载 V' + target.version);
       log(tag + '：下载 V' + target.version);
-      const dl = await downloadAttachment(target.attachId, { bin });
+      const dl = await downloadAttachment(target.attachId, { bin, profile });
       const safeName = String(it.companyName || target.companyName || it.companyId).replace(/[\\/:*?"<>|]/g, '_');
       out.files.push({
         companyId: String(it.companyId),
@@ -500,7 +507,7 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
   }
 
   if (host && host.opened && host.openedPage) {
-    const cc = await closeOwnedTab(host.openedPage, { bin });
+    const cc = await closeOwnedTab(host.openedPage, { bin, profile });
     if (cc.closed) log('已关闭本次导出临时打开的标签页');
   }
   PREP = { projectId: '', promise: null, pages: [] };
@@ -510,8 +517,8 @@ async function digestReports({ projectId, items, pollMs = 8000, maxWaitMs = 6000
 }
 
 /** 读项目下公司 + 各家可导出的文档类型（reportConfigList 是权威来源）。 */
-export async function listCompanies(projectId, { bin, onLog } = {}) {
-  return withBridgeRecovery(() => listCompaniesOnce(projectId, { bin }), { bin, onLog });
+export async function listCompanies(projectId, { bin, onLog, profile } = {}) {
+  return withBridgeRecovery(() => listCompaniesOnce(projectId, { bin, profile }), { bin, onLog });
 }
 
 /**
@@ -525,12 +532,12 @@ export async function listCompanies(projectId, { bin, onLog } = {}) {
  * 自己的配置表，比 report/project 列表更权威：列表为空可能是没生成，
  * 配置为空则是这个类型压根没建。
  */
-export async function listCompanyTypes(projectId, { bin, onLog } = {}) {
-  return withBridgeRecovery(() => listCompaniesOnce(projectId, { bin, keepEmpty: true }), { bin, onLog });
+export async function listCompanyTypes(projectId, { bin, onLog, profile } = {}) {
+  return withBridgeRecovery(() => listCompaniesOnce(projectId, { bin, keepEmpty: true, profile }), { bin, onLog });
 }
 
-async function listCompaniesOnce(projectId, { bin, keepEmpty = false } = {}) {
-  await prepare(projectId, { bin });
+async function listCompaniesOnce(projectId, { bin, keepEmpty = false, profile } = {}) {
+  await prepare(projectId, { bin, profile });
   const expr = pageExpr(`
     const res = await __api("/ty/api/company/list", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({projectId: ${JSON.stringify(String(projectId))}})});
     if (res.code !== 200) return JSON.stringify({__err: res.code, msg: res.msg});
@@ -540,7 +547,7 @@ async function listCompaniesOnce(projectId, { bin, keepEmpty = false } = {}) {
       types: [...new Set((c.reportConfigList || []).map(t => Number(t.reportType)).filter(t => [1,2,3].includes(t)))].sort()
     })));
   `);
-  const raw = await evalInPage(expr, { bin });
+  const raw = await evalInPage(expr, { bin, profile });
   const j = extractJson('{"r":' + raw + '}');
   const arr = j ? j.r : null;
   if (!Array.isArray(arr)) {

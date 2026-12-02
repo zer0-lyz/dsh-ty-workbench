@@ -9583,13 +9583,14 @@ window.__ModuleLoader__.load({
       const [dirInfo, setDirInfo] = useState(null);
       const [dirDraft, setDirDraft] = useState('');
       const [projDraft, setProjDraft] = useState('');
+      const [profileDraft, setProfileDraft] = useState('');
       const [dirBusy, setDirBusy] = useState(false);
       const [saveInfo, setSaveInfo] = useState('');
       const loadDir = async () => {
         try {
           const r = await fetch(PREFIX + '/store', { cache: 'no-store' });
           const d = await r.json();
-          if (d && !d.error) { setDirInfo(d); setDirDraft(d.dir || ''); setProjDraft(d.projectsDir || ''); }
+          if (d && !d.error) { setDirInfo(d); setDirDraft(d.dir || ''); setProjDraft(d.projectsDir || ''); setProfileDraft(d.browserProfile || ''); }
         } catch (e) { /* 宿主未重启时这个路由还是 404，忽略即可 */ }
       };
       useEffect(() => { loadDir(); }, []);
@@ -9633,6 +9634,18 @@ window.__ModuleLoader__.load({
           if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
           toast('已打开项目文件夹根目录');
         } catch (e) { toast('打开失败：' + ((e && e.message) || e), 'danger'); }
+      };
+      // 浏览器标识（opencli profile）：alias 或 contextId，决定浏览器通道接到哪个浏览器上下文。
+      const saveBrowserProfile = async (profile) => {
+        setDirBusy(true); setSaveInfo('');
+        try {
+          const r = await fetch(PREFIX + '/store', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ browserProfile: profile }) });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+          await loadDir();
+          toast(profile ? '浏览器标识已设为 ' + profile : '已恢复为自动选择浏览器', 'ok');
+        } catch (e) { toast('保存失败：' + ((e && e.message) || e), 'danger'); }
+        setDirBusy(false);
       };
       const saveNow = async () => {
         setSaveInfo('正在写盘…');
@@ -9787,6 +9800,20 @@ window.__ModuleLoader__.load({
           '本地项目的文件夹都建在这里（目录名「项目编号 项目简称」）；升级前建在数据目录下的老项目仍能打开。',
           h('br'),
           '目录来源：' + projSource + '。归档时整个项目文件夹移到 已归档/{年份}年/ 下，并自动增量更新文件库。',
+        ),
+        Sub('浏览器'),
+        h('div', { className: 'wb-row', style: { marginBottom: 8 } },
+          h('span', { className: 'wb-hint', style: { minWidth: 68 } }, '浏览器标识'),
+          h(Inp, { value: profileDraft, onChange: e => setProfileDraft(e.target.value), style: { flex: 1, minWidth: 320 }, placeholder: '留空 = 自动选择（opencli 默认浏览器）', title: 'opencli profile 的别名或 contextId' }),
+        ),
+        h('div', { className: 'wb-row', style: { marginBottom: 8 } },
+          h(Btn, { variant: 'pri', disabled: dirBusy, onClick: () => saveBrowserProfile(profileDraft.trim()) }, dirBusy ? '保存中…' : '保存更改'),
+          h(Btn, { disabled: dirBusy, onClick: () => { setProfileDraft(''); saveBrowserProfile(''); } }, '恢复默认'),
+        ),
+        h('div', { className: 'wb-hint', style: { lineHeight: 1.9 } },
+          '浏览器通道用 opencli 驱动你的浏览器；这里填 opencli 的 profile（别名或 contextId，可用 opencli profile list 查看）以指定用哪个浏览器上下文。',
+          h('br'),
+          '工作台本身不区分 Chrome / Edge 品牌——实际用哪个浏览器，取决于 opencli 扩展装在了哪个浏览器上。留空则用 opencli 的默认浏览器。',
         ),
         Sub('通知'),
         h('div', { className: 'wb-row', style: { marginBottom: 0 } },
