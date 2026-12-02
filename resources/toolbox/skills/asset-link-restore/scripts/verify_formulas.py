@@ -3,8 +3,10 @@
 import sys
 import formulas, openpyxl
 
-OUT = sys.argv[1] if len(sys.argv) > 1 else '浙江省二轻集团有限责任公司-明细表_链接恢复.xlsx'
-SRC = sys.argv[2] if len(sys.argv) > 2 else '浙江省二轻集团有限责任公司-明细表.xlsx'
+if len(sys.argv) < 3:
+    raise SystemExit('Usage: verify_formulas.py OUTPUT_WORKBOOK SOURCE_WORKBOOK')
+OUT = sys.argv[1]
+SRC = sys.argv[2]
 AMOUNT_TOL, RATE_TOL = 0.01, 0.01
 
 PREFIX = f"'[{OUT}]"

@@ -631,7 +631,9 @@ def save_report(report, leaf_check, sum_check, restored, path, outdir, base):
     return rep_path
 
 if __name__ == '__main__':
-    src = sys.argv[1] if len(sys.argv) > 1 else '浙江省二轻集团有限责任公司-明细表.xlsx'
+    if len(sys.argv) < 2:
+        raise SystemExit('Usage: restore_links.py WORKBOOK [OUTPUT_DIR]')
+    src = sys.argv[1]
     outdir = sys.argv[2] if len(sys.argv) > 2 else None
     out_xlsx, report, leaf_check, sum_check, hidden_orig, info = main(src, outdir)
     n_ok = sum(1 for x in report if x['结果'] == '一致')
