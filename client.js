@@ -9528,7 +9528,7 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- 环境自检清单：逐项给出状态与可操作引导 ----------
-    function EnvChecklist({ diag, onRefresh, onFix, fixBusy }) {
+    function EnvChecklist({ diag, onRefresh, onFix, fixBusy, onAgentFix, agentBusy }) {
       const ROWS = [
         { key: 'python', title: 'Python + openpyxl（表格导出后处理）' },
         { key: 'opencli', title: 'OpenCLI（浏览器通道 / 抓取）' },
@@ -9565,10 +9565,13 @@ window.__ModuleLoader__.load({
         (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
           ? h('p', { className: 'wb-hint', style: { margin: '8px 0 0' } }, '未就绪：' + diag.summary.missing.join('、') + '。补齐后可点「重新检测」。')
           : null,
-        h('div', { style: { marginTop: 8, display: 'flex', gap: 8, alignItems: 'center' } },
+        h('div', { style: { marginTop: 8, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
           h(Btn, { className: 'sm', onClick: onRefresh }, '重新检测'),
           (diag && diag.summary && diag.summary.missing && diag.summary.missing.some(x => ['Python+openpyxl', 'OpenCLI', '扫描依赖'].includes(x)))
             ? h(Btn, { className: 'sm', variant: 'pri', disabled: fixBusy, onClick: () => onFix && onFix(['python', 'opencli']) }, fixBusy ? '正在修复…' : '一键修复运行环境')
+            : null,
+          (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
+            ? h(Btn, { className: 'sm', disabled: agentBusy, onClick: () => onAgentFix && onAgentFix(diag.summary.missing.map(x => ({ 'Python+openpyxl': 'python', 'OpenCLI': 'opencli', 'tycpv': 'tycpv', '扫描依赖': 'scanner' }[x]))) }, agentBusy ? '正在询问…' : '交给模型排障')
             : null,
         ),
       );
@@ -9691,6 +9694,26 @@ window.__ModuleLoader__.load({
         }
         finally { setFixBusy(false); }
       };
+      // 交给模型排障：只把 targets 白名单发后端 /env/agent-fix（后端自行重跑诊断并脱敏），
+      // 模型返回「可核对」的修复建议。不自动执行任何建议。
+      const [agentFixBusy, setAgentFixBusy] = useState(false);
+      const [agentFixInfo, setAgentFixInfo] = useState('');
+      const runAgentFix = async (targets) => {
+        setAgentFixBusy(true); setAgentFixInfo('');
+        try {
+          const r = await fetch(PREFIX + '/env/agent-fix', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets }),
+          });
+          const d = await r.json().catch(() => ({}));
+          if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
+          setAgentFixInfo(d.answer || '');
+          if (!d.answer) toast('模型没有返回建议', 'warn');
+        } catch (e) {
+          setAgentFixInfo('排障失败：' + ((e && e.message) || e));
+          toast('排障失败：' + ((e && e.message) || e), 'danger');
+        }
+        finally { setAgentFixBusy(false); }
+      };
       const reseed = async () => {
         setSeedInfo('正在导入…');
         try {
@@ -9778,9 +9801,12 @@ window.__ModuleLoader__.load({
           : envErr
             ? h('div', { className: 'wb-alert danger', style: { marginBottom: 8 } }, '自检失败：' + envErr + h('br'), h('button', { className: 'wb-btn', type: 'button', onClick: runEnvDiag }, '重试'))
             : envDiag
-              ? h(EnvChecklist, { diag: envDiag, onRefresh: runEnvDiag, onFix: runEnvFix, fixBusy })
+              ? h(EnvChecklist, { diag: envDiag, onRefresh: runEnvDiag, onFix: runEnvFix, fixBusy, onAgentFix: runAgentFix, agentBusy: agentFixBusy })
               : null,
         fixInfo ? h('p', { className: 'wb-hint', style: { marginTop: 6 } }, fixInfo) : null,
+        agentFixInfo
+          ? h('div', { className: 'wb-hint', style: { marginTop: 8, whiteSpace: 'pre-wrap', lineHeight: 1.8, maxHeight: 360, overflow: 'auto', borderTop: '1px solid var(--dsw-alias-border-l1,#e3e6e8)', paddingTop: 8 } }, agentFixInfo)
+          : null,
         Sub('内置数据'),
         h('div', { className: 'wb-row', style: { marginBottom: 0 } },
           h(Btn, { variant: 'pri', onClick: reseed }, '重新导入内置考试日历'),

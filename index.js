@@ -1446,6 +1446,57 @@ async function streamOnce(llm, args, timeoutMs) {
   return { text: out, finishKind };
 }
 
+// ---------- 环境自检 → 模型修复方案 ----------
+// 「交给模型修复」只做「脱敏诊断 → 模型产出可核对建议」，绝不自动执行模型给的命令。
+// 安全红线：发给模型的内容只保留「缺什么 / 什么状态 / 怎么补」，绝不带文件路径、目录、
+// 项目数据、客户名或任何凭据；真正执行仍走白名单的 /env/fix（python + opencli）。
+const ENV_TARGET_KEYS = ['python', 'opencli', 'tycpv', 'scanner'];
+
+// 把一份诊断结果压成「只描述状态与缺项」的脱敏行，字段级剔除 bin/root/executable/binPath。
+function envTargetStatus(diag, key) {
+  const b = diag && diag[key];
+  if (!b) return { target: key, state: '未检测', detail: null };
+  const ok = !!b.ok;
+  const bits = [];
+  if (key === 'python') {
+    if (b.pythonVersion) bits.push('Python ' + b.pythonVersion);
+    if (b.openpyxlVersion) bits.push('openpyxl ' + b.openpyxlVersion);
+    if (!ok && b.reason) bits.push('原因：' + b.reason);
+  } else if (key === 'opencli') {
+    if (b.version) bits.push('opencli ' + b.version);
+    if (b.daemon && b.daemon.status) bits.push('daemon ' + b.daemon.status);
+    if (b.extension && b.extension.status) bits.push('扩展 ' + b.extension.status);
+  } else if (key === 'tycpv') {
+    bits.push(b.authenticated ? '已授权' : '未授权');
+    if (!ok && b.reason) bits.push('原因：' + b.reason);
+  } else if (key === 'scanner') {
+    if (b.modules && typeof b.modules === 'object') {
+      const missing = ['docx', 'openpyxl', 'xlrd', 'fitz'].filter(m => !b.modules[m]);
+      if (missing.length) bits.push('缺模块：' + missing.join('、'));
+    }
+  }
+  if (!ok && b.guidance) bits.push('建议：' + b.guidance);
+  return { target: key, state: ok ? '就绪' : '待修复', detail: bits.join(' · ') };
+}
+
+function buildEnvAgentPrompt(diag, targets) {
+  const rows = (targets || ENV_TARGET_KEYS).map(k => envTargetStatus(diag, k));
+  return [
+    '你是 DeepSeek Harness「个人工作台」插件的运行环境排障助手。',
+    '下面是我本机环境自检的脱敏结果（只含状态与缺项，不含任何文件路径、目录、项目数据或凭据）。',
+    '请针对每个「待修复」项，给出一份可直接照做的修复方案：',
+    '1) 用一句中文说明问题根因；',
+    '2) 列出具体命令（Windows 与 macOS 都给出，能合并的合并）；',
+    '3) 说明修复后如何验证。',
+    '能由工作台「一键修复运行环境」自动处理的项（Python 依赖 / OpenCLI），注明「可点一键修复」；',
+    '需要手动安装、登录或授权的项（如 tycpv 登录、浏览器登录态、验证码），明确说明，不要试图代做。',
+    '不要臆测我本机的具体路径或账号，不要让我上传任何数据，不要输出任何路径。',
+    '',
+    '环境自检结果：',
+    rows.map(r => '- ' + r.target + '：' + (r.detail ? r.state + '（' + r.detail + '）' : r.state)).join('\n'),
+  ].join('\n');
+}
+
 const CONTRACT_FIELD_LISTS = {
   project: ['shortName', 'baseDate', 'economicBehavior', 'objectReport', 'scopeReport', 'valueType', 'purposeReport', 'purpose', 'objectReport2', 'inOut', 'equityRatio', 'bizNature', 'purposeOther'],
   customer: ['type', 'name', 'shortName', 'creditCode', 'entType', 'address', 'capital', 'legalRep', 'business', 'relation', 'idCard', 'stateOwned', 'listed'],
@@ -3034,6 +3085,43 @@ export function apply(ctx) {
         try { return json(await diagnoseEnvironment({ signal: controller.signal })); }
         catch (e) { return json({ ok: false, error: String(e.message || e) }, 500); }
         finally { clearTimeout(timer); }
+      },
+    },
+    {
+      // 交给模型排障：把脱敏后的环境自检结果发给 DSH 默认模型，返回「可核对」的修复建议。
+      // 不执行任何模型建议；真正修复仍走 /env/fix 白名单（python + opencli）。
+      // 安全：不在请求里接收任何诊断原文，后端总是自己重跑 diagnoseEnvironment 再脱敏，
+      //       避免前端注入路径/项目数据/凭据；发给模型的内容只含状态与缺项。
+      path: PREFIX + '/env/agent-fix', methods: ['POST'], fetch: async (req) => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 60000);
+        try {
+          const body = await req.json().catch(() => ({}));
+          const want = Array.isArray(body.targets) && body.targets.length
+            ? body.targets.filter(t => ENV_TARGET_KEYS.includes(t))
+            : ENV_TARGET_KEYS.slice();
+          if (!want.length) return json({ ok: false, error: '没有可排障的目标' }, 400);
+          const llm = readLlm(ctx);
+          if (!llm || typeof llm.stream !== 'function') return json({ ok: false, error: '宿主没有可用的模型服务' + await modelDiagnostics(ctx) }, 503);
+          const sel = (body.provider && body.model) ? { provider: String(body.provider), model: String(body.model) } : await resolveModel(ctx);
+          if (!sel || !sel.provider || !sel.model) return json({ ok: false, error: '没有可用的模型' + await modelDiagnostics(ctx) }, 503);
+          const diag = await diagnoseEnvironment({ signal: controller.signal });
+          const prompt = buildEnvAgentPrompt(diag, want);
+          const r = await streamOnce(llm, {
+            provider: sel.provider,
+            model: sel.model,
+            system: '你是运行环境排障助手，只输出可核对的中文修复建议，绝不虚构路径或账号。',
+            messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+            temperature: 0.2,
+            maxTokens: 1600,
+            purpose: 'workbench-env-agent-fix',
+          }, 55000);
+          return json({ ok: true, provider: sel.provider, model: sel.model, answer: r.text, prompt });
+        } catch (e) {
+          return json({ ok: false, error: String(e.message || e) }, 500);
+        } finally {
+          clearTimeout(timer);
+        }
       },
     },
     {
