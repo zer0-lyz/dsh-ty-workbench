@@ -63,6 +63,41 @@ async function loadProfileModule() {
 }
 
 /**
+ * 加载 opencli 的 daemon-client（拿 getDaemonHealth），用于「profile 已连接」预检。
+ * 失败返回 { error }（不抛错），由调用方决定是否降级为「无预检」。
+ */
+async function loadDaemonModule() {
+  const root = resolveOpencliRoot();
+  if (!root) return { error: '没找到 opencli（可用环境变量 DSH_OPENCLI_ROOT 指定包根目录）' };
+  const entry = join(root, 'dist', 'src', 'browser', 'daemon-client.js');
+  if (!existsSync(entry)) return { error: 'opencli 缺少 daemon-client（' + entry + '）' };
+  try {
+    const mod = await import(pathToFileURL(entry).href);
+    if (!mod || typeof mod.getDaemonHealth !== 'function') return { error: '当前 opencli 版本不兼容：没有导出 getDaemonHealth' };
+    return { mod };
+  } catch (e) {
+    return { error: '加载 opencli daemon-client 失败：' + (e && e.message ? e.message : String(e)) };
+  }
+}
+
+/**
+ * 预检指定 contextId 的浏览器是否已连接（只读 /status，无副作用）。
+ * 这是「拒绝慢失败」的纯优化：opencli 对格式合法但不存在的 profile 会硬 pin 后
+ * 挂到 connect 超时才报 profile-disconnected，这里提前到 <1s 干净拒绝。
+ * 任何预检失败（daemon 未起 / 模块缺失 / 网络异常）都返回 null —— 不阻断正确性，
+ * 仍由 opencli 自身兜底拒绝（只是可能慢）。
+ */
+async function precheckProfileConnected(contextId) {
+  const loaded = await loadDaemonModule();
+  if (!loaded.mod) return null;
+  try {
+    return await loaded.mod.getDaemonHealth({ contextId, timeout: 3000 });
+  } catch {
+    return null;
+  }
+}
+
+/**
  * 把工作台 browserProfile 配置映射为 connect() 的路由参数。
  * 与 opencli CLI 的 `--profile` 语义完全一致：
  *  - 有值 → resolveProfileSelection 做 alias→contextId 解析，显式硬 pin（contextId）。
@@ -74,6 +109,7 @@ export async function profileConnectParams(profile, deps = {}) {
   const p = profile == null ? '' : String(profile).trim();
   if (!p) return {}; // 未指定 → 自动选择
   const loadModule = deps.loadProfileModule || loadProfileModule;
+  const precheck = deps.precheckProfileConnected || precheckProfileConnected;
   const loaded = await loadModule();
   if (!loaded.mod) {
     throw new Error('已指定浏览器标识「' + p + '」，但' + (loaded.error || 'opencli 无法提供 profile 解析') + '，无法确认目标浏览器，已停止（不会改用默认浏览器）。请升级 opencli 或清空浏览器标识以使用自动选择。');
@@ -89,6 +125,12 @@ export async function profileConnectParams(profile, deps = {}) {
   const params = (typeof mod.profileRouteParams === 'function' && mod.profileRouteParams(selection)) || {};
   if (!params.contextId) {
     throw new Error('无法把浏览器标识「' + p + '」映射为硬 pin 的 contextId（opencli 未返回连接参数），已停止（不会改用默认浏览器）。');
+  }
+  // 追加「profile 已连接」预检：格式合法但不存在的 contextId 会被 opencli 硬 pin 后
+  // 挂到 connect 超时（默认 45s）才报 profile-disconnected；这里提前 <1s 干净拒绝。
+  const health = await precheck(params.contextId);
+  if (health && health.state === 'profile-disconnected') {
+    throw new Error('浏览器标识「' + p + '」（contextId ' + params.contextId + '）对应的浏览器未连接或不存在，已停止（不会改用默认浏览器）。请在 opencli 里连接该浏览器，或清空浏览器标识使用自动选择。');
   }
   return params;
 }

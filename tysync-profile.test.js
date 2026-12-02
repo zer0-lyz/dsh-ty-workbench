@@ -81,9 +81,40 @@ test('指定 profile 成功：返回硬 pin 的 { contextId }，alias 已解析�
         profileRouteParams: (s) => ({ contextId: s.contextId }),
       },
     }),
+    precheckProfileConnected: async () => null,
   };
   const got = await profileConnectParams('work', ok);
   assert.deepEqual(got, { contextId: 'ctx-real-9' });
+});
+
+test('指定 profile 但预检返回 profile-disconnected：拒绝执行（快速失败，不挂 45s）', async () => {
+  const gone = {
+    loadProfileModule: async () => ({
+      mod: {
+        resolveProfileSelection: () => ({ contextId: 'ctx-gone', source: 'explicit' }),
+        profileRouteParams: (s) => ({ contextId: s.contextId }),
+      },
+    }),
+    precheckProfileConnected: async () => ({ state: 'profile-disconnected' }),
+  };
+  await assert.rejects(
+    () => profileConnectParams('work', gone),
+    /未连接或不存在/,
+  );
+});
+
+test('指定 profile 预检失败（返回 null）不阻断：仍返回硬 pin 参数（交给 opencli 兜底）', async () => {
+  const noprecheck = {
+    loadProfileModule: async () => ({
+      mod: {
+        resolveProfileSelection: () => ({ contextId: 'ctx-ok', source: 'explicit' }),
+        profileRouteParams: (s) => ({ contextId: s.contextId }),
+      },
+    }),
+    precheckProfileConnected: async () => null,
+  };
+  const got = await profileConnectParams('work', noprecheck);
+  assert.deepEqual(got, { contextId: 'ctx-ok' });
 });
 
 test('指定 profile 但 profileRouteParams 缺失：拒绝执行（不自行猜连接参数）', async () => {
