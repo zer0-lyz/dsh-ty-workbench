@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { diagnosePythonEnvironmentAsync } from './python-environment.js';
-import { resolveOpencliBin, resolveOpencliRoot } from './opencli-discovery.js';
+import { diagnoseBrowserChannel } from './browser-discovery.js';
 import { findTycpv, createCliAuth } from './cli-auth.js';
 
 const SCANNER_MODULES = ['docx', 'openpyxl', 'xlrd', 'fitz'];
@@ -78,14 +78,20 @@ export async function diagnoseEnvironment(options = {}) {
     guidance: python.ok ? null : pythonGuidance(python.reason),
   };
 
-  // 2. OpenCLI（浏览器通道）
-  const opencliBin = resolveOpencliBin();
-  const opencliRoot = resolveOpencliRoot();
+  // 2. OpenCLI（浏览器通道）：分层探测可执行性 → daemon → 扩展，不再用「找到文件」冒充就绪。
+  const browser = await diagnoseBrowserChannel({ signal });
   result.opencli = {
-    ok: !!opencliBin,
-    bin: opencliBin,
-    root: opencliRoot,
-    guidance: opencliBin ? null : '浏览器通道需要 OpenCLI。可在 DSH 设置 → 浏览器代理 一键启动（会自动装 daemon/扩展/opencli），或 `npm i -g @jackwener/opencli` 后确保 daemon 运行、扩展已连接。',
+    ok: browser.ok,
+    checked: browser.checked,
+    bin: browser.bin,
+    root: browser.root,
+    version: browser.version,
+    runnable: browser.runnable,
+    daemon: browser.daemon,
+    extension: browser.extension,
+    profiles: browser.profiles,
+    browserKind: browser.browserKind,
+    guidance: browser.guidance,
   };
 
   // 3. tycpv（天源 CLI 导出）

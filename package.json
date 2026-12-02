@@ -43,6 +43,7 @@
     "environment-diagnostics.js",
     "fix-environment.js",
     "opencli-discovery.js",
+    "browser-discovery.js",
     "resources/print-format-skills/**",
     "tianyuan-web.js",
     "tianyuan-session.js",
