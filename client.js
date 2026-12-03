@@ -9652,21 +9652,30 @@ window.__ModuleLoader__.load({
         setDirBusy(false);
       };
       // 从环境自检里取 opencli 探测到的 profile 清单（若已检测），展示可选目标；
-      // 没有诊断数据时保持手填，不强求一定有列表（部分 opencli 版本/无扩展环境枚举不到）。
+      // 检测不到时不再整个隐藏——始终渲染本区块：有 profile 给可选按钮，
+      // 没有 profile 给「为什么没有」的引导（opencli 只能枚举已连接的浏览器上下文，
+      // 无扩展/未开浏览器的环境列表为空是预期，不是 UI 故障）。
       const browserProfilePicker = () => {
         const pro = envDiag && envDiag.opencli && Array.isArray(envDiag.opencli.profiles) ? envDiag.opencli.profiles : [];
-        if (!pro.length) return null;
+        const checked = !!(envDiag && envDiag.opencli && envDiag.opencli.checked);
         const label = p => p.alias || p.id;
         const cur = (profileDraft || '').trim();
         return h('div', { className: 'wb-hint', style: { marginBottom: 8 } },
-          h('div', { style: { marginBottom: 4 } }, '检测到的可用浏览器上下文（点击填入）：'),
-          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
-            pro.map(p => h('button', {
-              key: p.id, type: 'button', className: 'wb-btn sm',
-              style: cur === String(p.id) || (p.alias && cur === String(p.alias)) ? { outline: '2px solid var(--dsw-alias-primary,#2f6fed)' } : {},
-              onClick: () => setProfileDraft(p.alias || String(p.id)),
-            }, label(p) + (p.connected ? '（已连接）' : ''))),
-          ),
+          pro.length
+            ? [
+                h('div', { key: 't', style: { marginBottom: 4 } }, '检测到的可用浏览器上下文（点击填入）：'),
+                h('div', { key: 'b', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
+                  pro.map(p => h('button', {
+                    key: p.id, type: 'button', className: 'wb-btn sm',
+                    style: cur === String(p.id) || (p.alias && cur === String(p.alias)) ? { outline: '2px solid var(--dsw-alias-primary,#2f6fed)' } : {},
+                    onClick: () => setProfileDraft(p.alias || String(p.id)),
+                  }, label(p) + (p.connected ? '（已连接）' : ''))),
+                ),
+              ]
+            : h('div', { style: { marginBottom: 4 } },
+                checked
+                  ? '未检测到任何已连接的浏览器上下文。请先：① 打开 Chrome（或装了 OpenCLI 扩展的浏览器）；② 确认扩展已启用并连接 daemon（chrome://extensions）；③ 点下方「重新检测」。之后这里会列出可选的浏览器上下文；也可以直接手填 profile 别名或 contextId。'
+                  : '浏览器上下文列表需要先跑一次「运行环境自检」（下方按钮）来枚举；也可以直接手填 profile 别名或 contextId。'),
         );
       };
       const saveNow = async () => {

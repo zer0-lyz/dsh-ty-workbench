@@ -48,92 +48,9 @@ async function loadBrowserBridge() {
   return mod;
 }
 
-/**
- * 动态加载 opencli 的 profile 模块（含 alias→contextId 解析），避免硬依赖内部路径。
- * 成功返回 { mod }；失败返回 { error }（不抛错，由调用方按「是否指定 profile」决定是否拒绝）。
- */
-async function loadProfileModule() {
-  const root = resolveOpencliRoot();
-  if (!root) return { error: '没找到 opencli（可用环境变量 DSH_OPENCLI_ROOT 指定包根目录）' };
-  const entry = join(root, 'dist', 'src', 'browser', 'profile.js');
-  if (!existsSync(entry)) return { error: '当前 opencli 版本不支持 profile 机制（缺少 ' + entry + '）' };
-  const mod = await import(pathToFileURL(entry).href);
-  if (!mod || typeof mod.resolveProfileSelection !== 'function') return { error: '当前 opencli 版本不兼容：没有导出 resolveProfileSelection' };
-  return { mod };
-}
-
-/**
- * 加载 opencli 的 daemon-client（拿 getDaemonHealth），用于「profile 已连接」预检。
- * 失败返回 { error }（不抛错），由调用方决定是否降级为「无预检」。
- */
-async function loadDaemonModule() {
-  const root = resolveOpencliRoot();
-  if (!root) return { error: '没找到 opencli（可用环境变量 DSH_OPENCLI_ROOT 指定包根目录）' };
-  const entry = join(root, 'dist', 'src', 'browser', 'daemon-client.js');
-  if (!existsSync(entry)) return { error: 'opencli 缺少 daemon-client（' + entry + '）' };
-  try {
-    const mod = await import(pathToFileURL(entry).href);
-    if (!mod || typeof mod.getDaemonHealth !== 'function') return { error: '当前 opencli 版本不兼容：没有导出 getDaemonHealth' };
-    return { mod };
-  } catch (e) {
-    return { error: '加载 opencli daemon-client 失败：' + (e && e.message ? e.message : String(e)) };
-  }
-}
-
-/**
- * 预检指定 contextId 的浏览器是否已连接（只读 /status，无副作用）。
- * 这是「拒绝慢失败」的纯优化：opencli 对格式合法但不存在的 profile 会硬 pin 后
- * 挂到 connect 超时才报 profile-disconnected，这里提前到 <1s 干净拒绝。
- * 任何预检失败（daemon 未起 / 模块缺失 / 网络异常）都返回 null —— 不阻断正确性，
- * 仍由 opencli 自身兜底拒绝（只是可能慢）。
- */
-async function precheckProfileConnected(contextId) {
-  const loaded = await loadDaemonModule();
-  if (!loaded.mod) return null;
-  try {
-    return await loaded.mod.getDaemonHealth({ contextId, timeout: 3000 });
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 把工作台 browserProfile 配置映射为 connect() 的路由参数。
- * 与 opencli CLI 的 `--profile` 语义完全一致：
- *  - 有值 → resolveProfileSelection 做 alias→contextId 解析，显式硬 pin（contextId）。
- *    只要用户指定了 profile，任何无法解析/无法硬 pin 的情况都抛错拒绝执行，
- *    **绝不静默退回默认浏览器**（避免写到另一个账号的浏览器上下文）。
- *  - 空值 → 返回 {}，由 connect 内部用 defaultContextId（preferred）仲裁（自动选择）。
- */
-export async function profileConnectParams(profile, deps = {}) {
-  const p = profile == null ? '' : String(profile).trim();
-  if (!p) return {}; // 未指定 → 自动选择
-  const loadModule = deps.loadProfileModule || loadProfileModule;
-  const precheck = deps.precheckProfileConnected || precheckProfileConnected;
-  const loaded = await loadModule();
-  if (!loaded.mod) {
-    throw new Error('已指定浏览器标识「' + p + '」，但' + (loaded.error || 'opencli 无法提供 profile 解析') + '，无法确认目标浏览器，已停止（不会改用默认浏览器）。请升级 opencli 或清空浏览器标识以使用自动选择。');
-  }
-  const mod = loaded.mod;
-  if (!mod || typeof mod.resolveProfileSelection !== 'function') {
-    throw new Error('已指定浏览器标识「' + p + '」，但 opencli 的 profile 模块不兼容（缺少 resolveProfileSelection），无法确认目标浏览器，已停止（不会改用默认浏览器）。请升级 opencli 或清空浏览器标识以使用自动选择。');
-  }
-  const selection = mod.resolveProfileSelection(p);
-  if (!selection || !selection.contextId || selection.source !== 'explicit') {
-    throw new Error('无法解析浏览器标识「' + p + '」（opencli 未返回明确目标），已停止（不会改用默认浏览器）。请检查该标识是否存在。');
-  }
-  const params = (typeof mod.profileRouteParams === 'function' && mod.profileRouteParams(selection)) || {};
-  if (!params.contextId) {
-    throw new Error('无法把浏览器标识「' + p + '」映射为硬 pin 的 contextId（opencli 未返回连接参数），已停止（不会改用默认浏览器）。');
-  }
-  // 追加「profile 已连接」预检：格式合法但不存在的 contextId 会被 opencli 硬 pin 后
-  // 挂到 connect 超时（默认 45s）才报 profile-disconnected；这里提前 <1s 干净拒绝。
-  const health = await precheck(params.contextId);
-  if (health && health.state === 'profile-disconnected') {
-    throw new Error('浏览器标识「' + p + '」（contextId ' + params.contextId + '）对应的浏览器未连接或不存在，已停止（不会改用默认浏览器）。请在 opencli 里连接该浏览器，或清空浏览器标识使用自动选择。');
-  }
-  return params;
-}
+// profile 解析 + 连接预检逻辑抽到 opencli-profile.js，三条浏览器通道（同步/报告/收益法）共用。
+// 这里 re-export 保持 `import { profileConnectParams } from './tysync.js'` 的既有调用面不变。
+export { profileConnectParams } from './opencli-profile.js';
 
 /** 只取有值的字段，空值一律不写（避免把线上已有内容清空）。 */
 function val(v) {

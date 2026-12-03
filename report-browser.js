@@ -14,6 +14,7 @@
 import { spawn } from 'node:child_process';
 
 import { resolveOpencliBin, opencliInvocation } from './opencli-discovery.js';
+import { assertProfileConnected } from './opencli-profile.js';
 export { resolveOpencliBin } from './opencli-discovery.js';
 
 const SESSION = 'dsh-report';
@@ -85,6 +86,10 @@ export async function evalInPage(expr, { timeout = 180000, bin, profile } = {}) 
  * 绑定失败通常意味着：浏览器没开、或 OpenCLI 扩展未启用。
  */
 export async function ensureBound({ bin, profile } = {}) {
+  // 指定 profile 时先做「已连接」预检：格式合法但不存在的 profile 会被 opencli 硬 pin 后
+  // 挂到 connect 超时（默认 45s）才报 profile-disconnected。这里提前 <1s 干净拒绝，
+  // 且绝不静默退回默认浏览器（避免写到另一个账号的浏览器上下文）。
+  await assertProfileConnected(profile);
   // 只探测会话是否已有可用页面；不调用 bind。
   // bind 会把会话绑到用户"当前活跃标签页"，等于劫持用户正在看的页面；
   // 这里改用 open 在同一个浏览器 profile 里开一个我们自己拥有的标签页，
@@ -110,6 +115,9 @@ export async function ensureBound({ bin, profile } = {}) {
 
 /** 打开（或复用）一个天源页面作为 API 调用宿主，并确认没被踢到登录页。 */
 export async function openTyHost(projectId, { bin, profile } = {}) {
+  // 指定 profile 时先做「已连接」预检：格式合法但不存在的 profile 会被 opencli 硬 pin 后
+  // 挂到 connect 超时（默认 45s）才报 profile-disconnected。这里提前 <1s 干净拒绝。
+  await assertProfileConnected(profile);
   const target = `${TY_ORIGIN}/ty/operation/${projectId}/report`;
   const cur = await runOpencli(['browser', SESSION, 'get', 'url'], { timeout: 30000, bin, profile });
   const curUrl = String(cur.stdout || '').trim().split('\n')[0] || '';

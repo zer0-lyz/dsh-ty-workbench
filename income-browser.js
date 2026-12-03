@@ -24,6 +24,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const ROOT = HERE;
 
 import { resolveOpencliBin, opencliInvocation } from './opencli-discovery.js';
+import { assertProfileConnected } from './opencli-profile.js';
 
 const SESSION = 'dsh-income';          // 与报告导出会话分开，避免互相抢当前标签页
 const TY_ORIGIN = 'https://excel.zhrdc.net';
@@ -209,6 +210,11 @@ export async function runIncomeCommand({ command, projectId, companyId, groupId,
     e.code = 'NO_OPENCLI';
     throw e;
   }
+
+  // 指定 profile 时先做「已连接」预检：格式合法但不存在的 profile 会被 opencli 硬 pin 后
+  // 挂到 connect 超时（默认 45s）才报 profile-disconnected。这里提前 <1s 干净拒绝，
+  // 且绝不静默退回默认浏览器（避免写到另一个账号的浏览器上下文）。
+  await assertProfileConnected(profile);
 
   // 确保会话指向本项目/公司的收益法页面（复用页面登录态，不打扰用户当前标签页）
   const target = `${TY_ORIGIN}${INCOME_PATH}/${projectId}/${companyId}/income-approach`;
