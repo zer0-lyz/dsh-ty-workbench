@@ -1,10 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
-  parseVersion, parseDaemonStatus, parseDoctor, parseProfiles, cmpVersion,
+  parseVersion, parseDaemonStatus, parseDoctor, parseProfiles, cmpVersion, diagnoseBrowserChannel,
 } from './browser-discovery.js';
 
 function fixture(fn) {
@@ -62,6 +62,40 @@ test('parseProfiles only reads the Connected Browser Bridge section', () => {
     { id: 'abc12345', alias: null, connected: false },
   ]);
   assert.deepEqual(parseProfiles('no such section'), []);
+});
+
+function diagnosticProbe({ profileExitCode = 0, profileOutput = 'Connected Browser Bridge profiles', versionExitCode = 0 } = {}) {
+  const calls = [];
+  const probe = async args => {
+    calls.push(args.join(' '));
+    if (args[0] === '--version') return { code: versionExitCode, stdout: versionExitCode === 0 ? '2.0.3' : '', stderr: '' };
+    if (args[0] === 'daemon') return { code: 0, stdout: 'Daemon: running', stderr: '' };
+    if (args[0] === 'doctor') return { code: 0, stdout: ['[OK] Daemon: running', '[OK] Extension: connected', '[OK] Connectivity: connected'].join(String.fromCharCode(10)), stderr: '' };
+    if (args[0] === 'profile') return { code: profileExitCode, stdout: profileOutput, stderr: '' };
+    throw new Error('Unexpected probe args: ' + args.join(' '));
+  };
+  return { probe, calls };
+}
+
+test('diagnoseBrowserChannel distinguishes successful empty profile list from failed query', async () => {
+  const empty = diagnosticProbe({ profileOutput: 'Connected Browser Bridge profiles\\n' });
+  const emptyResult = await diagnoseBrowserChannel({ bin: '/fake/opencli', root: '/fake/root', probe: empty.probe });
+  assert.equal(emptyResult.profilesChecked, true);
+  assert.deepEqual(emptyResult.profiles, []);
+
+  const failed = diagnosticProbe({ profileExitCode: 2 });
+  const failedResult = await diagnoseBrowserChannel({ bin: '/fake/opencli', root: '/fake/root', probe: failed.probe });
+  assert.equal(failedResult.checked, true);
+  assert.equal(failedResult.profilesChecked, false);
+  assert.deepEqual(failedResult.profiles, []);
+});
+
+test('diagnoseBrowserChannel leaves profilesChecked false when profile enumeration is skipped', async () => {
+  const notRunnable = diagnosticProbe({ versionExitCode: 1 });
+  const result = await diagnoseBrowserChannel({ bin: '/fake/opencli', root: '/fake/root', probe: notRunnable.probe });
+  assert.equal(result.runnable, false);
+  assert.equal(result.profilesChecked, false);
+  assert.equal(notRunnable.calls.includes('profile list'), false);
 });
 
 test('cmpVersion orders versions and returns null when unparseable', () => {

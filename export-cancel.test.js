@@ -7,16 +7,30 @@
 //   5) 正常完成的任务：进度快照被删除（不残留）
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, mkdirSync, writeFileSync, chmodSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { diagnosePythonEnvironmentAsync } from './python-environment.js';
 
-const fakeSkillsRoot = mkdtempSync(join(tmpdir(), 'ty-cancel-skills-'));
+const fakeSkillsRoot = mkdtempSync(join(tmpdir(), "ty-cancel-skills-"));
 const priorSkills = process.env.TIANYUAN_PRINT_SKILLS_DIR;
-for (const file of ['appraisal-detail-print-format/scripts/adjust_appraisal_detail_print.py', 'appraisal-declaration-print-format/scripts/adjust_appraisal_declaration_print.py']) {
+const formatterFiles = [
+  'appraisal-detail-print-format/scripts/adjust_appraisal_detail_print.py',
+  'appraisal-declaration-print-format/scripts/adjust_appraisal_declaration_print.py',
+];
+for (const file of formatterFiles) {
   const path = join(fakeSkillsRoot, file);
   mkdirSync(join(path, '..'), { recursive: true });
   writeFileSync(path, '# mock\n');
+}
+const pythonEnvironment = await diagnosePythonEnvironmentAsync({ timeoutMs: 1000 });
+const pythonSkipReason = pythonEnvironment.ok ? false : 'Python >=3.10 with openpyxl is required for the subprocess export tests';
+// 用真实解释器生成一个最小合法 xlsx（zipfile 校验需要），跨平台且不依赖手写二进制。
+let minimalXlsx = null;
+if (pythonEnvironment.ok) {
+  const { execFileSync } = await import('node:child_process');
+  const py = pythonEnvironment.executable;
+  minimalXlsx = execFileSync(py, ['-c', 'import io,sys,openpyxl\nb=io.BytesIO()\nw=openpyxl.Workbook()\nw.save(b)\nsys.stdout.buffer.write(b.getvalue())'], { maxBuffer: 1 << 20 });
 }
 process.env.TIANYUAN_PRINT_SKILLS_DIR = fakeSkillsRoot;
 after(() => {
@@ -84,14 +98,26 @@ test('runManualWorkflow：cancel/onSpawn 类型错误被拒绝', async () => {
   rmSync(outRoot, { recursive: true, force: true });
 });
 
-test('手动整理路由 + 慢速 python：中途 cancel → 400 已取消、进度保留 cancelled、可重复终止返回 404', { timeout: 60000 }, async () => {
-  // 慢速 python stub：任何调用睡 30 秒，保证窗口足够点击 cancel。必须带 shebang（execFile 直接执行）。
-  const stubDir = mkdtempSync(join(tmpdir(), 'ty-slowpy-'));
-  const stubPy = join(stubDir, 'slowpython.py');
-  writeFileSync(stubPy, '#!/usr/bin/env python3\nimport sys,time\nif len(sys.argv)>2 and sys.argv[1]=="-c" and "import json,sys" in sys.argv[2]:\n print(\'{"python":"3.11.0","openpyxl":"3.1.0"}\')\nelse:\n time.sleep(30)\n');
-  chmodSync(stubPy, 0o755);
+// 真实解释器 + 可移植的临时 formatter 脚本：Windows 不能执行无扩展名的 shebang 假 python，
+// 所以改为「真实 Python 做 -c 探测 + 指向慢/快脚本的 TIANYUAN_PRINT_SKILLS_DIR」。
+const slowSkillsRoot = mkdtempSync(join(tmpdir(), 'ty-slow-skills-'));
+for (const file of formatterFiles) {
+  const path = join(slowSkillsRoot, file);
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, 'import time\ntime.sleep(30)\n');
+}
+const fastSkillsRoot = mkdtempSync(join(tmpdir(), 'ty-fast-skills-'));
+for (const file of formatterFiles) {
+  const path = join(fastSkillsRoot, file);
+  mkdirSync(join(path, '..'), { recursive: true });
+  writeFileSync(path, 'import sys\nsys.exit(0 if "--skip-fill" in sys.argv or "--no-backup" in sys.argv else 2)\n');
+}
+
+test('手动整理路由 + 慢速 python：中途 cancel → 400 已取消、进度保留 cancelled、可重复终止返回 404', { timeout: 60000, skip: pythonSkipReason }, async () => {
   const realPython = process.env.WORKBENCH_PYTHON;
-  process.env.WORKBENCH_PYTHON = stubPy;
+  const realSkills = process.env.TIANYUAN_PRINT_SKILLS_DIR;
+  process.env.WORKBENCH_PYTHON = pythonEnvironment.executable;
+  process.env.TIANYUAN_PRINT_SKILLS_DIR = slowSkillsRoot;
   try {
     const outRoot = mkdtempSync(join(tmpdir(), 'ty-cancel-e2e-'));
     const outDir = join(outRoot, 'out');
@@ -127,24 +153,23 @@ test('手动整理路由 + 慢速 python：中途 cancel → 400 已取消、进
     rmSync(outRoot, { recursive: true, force: true });
   } finally {
     if (realPython === undefined) delete process.env.WORKBENCH_PYTHON; else process.env.WORKBENCH_PYTHON = realPython;
-    rmSync(stubDir, { recursive: true, force: true });
+    if (realSkills === undefined) delete process.env.TIANYUAN_PRINT_SKILLS_DIR; else process.env.TIANYUAN_PRINT_SKILLS_DIR = realSkills;
   }
 });
 
-test('正常完成的任务：进度快照被删除', { timeout: 60000 }, async () => {
-  // 即退 stub python：所有 run 调用立即成功（declare+applyFormat 不校验产出物，走完整收尾）。
-  const stubDir = mkdtempSync(join(tmpdir(), 'ty-fastpy-'));
-  const stubPy = join(stubDir, 'fastpython.py');
-  writeFileSync(stubPy, '#!/usr/bin/env python3\nimport sys\nif len(sys.argv)>2 and sys.argv[1]=="-c" and "import json,sys" in sys.argv[2]:\n print(\'{"python":"3.11.0","openpyxl":"3.1.0"}\')\n');
-  chmodSync(stubPy, 0o755);
+test('正常完成的任务：进度快照被删除', { timeout: 60000, skip: pythonSkipReason }, async () => {
+  // 即退 formatter 脚本：所有 run 调用立即成功（declare+applyFormat 不校验产出物，走完整收尾）。
   const realPython = process.env.WORKBENCH_PYTHON;
-  process.env.WORKBENCH_PYTHON = stubPy;
+  const realSkills = process.env.TIANYUAN_PRINT_SKILLS_DIR;
+  process.env.WORKBENCH_PYTHON = pythonEnvironment.executable;
+  process.env.TIANYUAN_PRINT_SKILLS_DIR = fastSkillsRoot;
   try {
     const outRoot = mkdtempSync(join(tmpdir(), 'ty-ok-e2e-'));
     const outDir = join(outRoot, 'out');
     mkdirSync(outDir);
     const src = join(outRoot, 'c.xlsx');
-    writeFileSync(src, 'fast');
+    // 产品在格式整理后会用 zipfile 校验产出物，所以给一个真实（最小）的 xlsx 字节流。
+    writeFileSync(src, minimalXlsx);
     const jobId = 'ok-e2e-0001';
     const r = await jsonRes(req(manualRoute, { jobId, sourcePath: src, outputDir: outDir, kind: 'declare', applyFormat: true }));
     assert.equal(r.status, 200);
@@ -153,6 +178,6 @@ test('正常完成的任务：进度快照被删除', { timeout: 60000 }, async 
     rmSync(outRoot, { recursive: true, force: true });
   } finally {
     if (realPython === undefined) delete process.env.WORKBENCH_PYTHON; else process.env.WORKBENCH_PYTHON = realPython;
-    rmSync(stubDir, { recursive: true, force: true });
+    if (realSkills === undefined) delete process.env.TIANYUAN_PRINT_SKILLS_DIR; else process.env.TIANYUAN_PRINT_SKILLS_DIR = realSkills;
   }
 });

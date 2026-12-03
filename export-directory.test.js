@@ -5,6 +5,11 @@ import { mkdtemp, mkdir, writeFile, readFile, realpath, rm } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join, dirname, basename } from 'node:path';
 
+// Windows 说明：模拟 CLI 是带 shebang 的 python 脚本，Windows 无法直接 spawn；
+// 且产品对 Windows .cmd/.bat 版 tycpv 的导出路径按安全策略拒绝（cli-auth.js assertSafeTycpv），
+// 因此本文件在 win32 上整体 skip。Windows 真实导出链路按 WINDOWS-ACCEPTANCE.md 用原生 tycpv.exe 实机验证。
+const skipOnWindows = process.platform === 'win32' ? '模拟 tycpv 是 shebang 脚本，Windows 无法 spawn；改用 WINDOWS-ACCEPTANCE.md 实机验证' : false;
+
 const root = await mkdtemp(join(tmpdir(), 'ty-export-directory-'));
 process.env.DSH_WORKBENCH_DATA_DIR = join(root, 'data');
 process.env.TIANYUAN_PRINT_SKILLS_DIR = join(root, 'skills');
@@ -30,7 +35,7 @@ try {
   mod.apply({ connection: { fetch: { register: r => { routes.push(r); return () => {}; } } }, logger: { warn() {}, info() {} }, effect: fn => fn() });
   const route = routes.find(r => r.path === '/api/workbench/ty/export');
   assert.ok(route);
-  test('批次直接位于输出根目录，重复导出唯一且按公司隔离同名文件', async () => {
+  test('批次直接位于输出根目录，重复导出唯一且按公司隔离同名文件', { skip: skipOnWindows }, async () => {
     const output = join(root, 'output');
     await mkdir(output);
     async function run() {
@@ -55,7 +60,7 @@ try {
       assert.notDeepEqual(a, b);
     }
   });
-  test('applyFill 默认启用时对不匹配模板安全跳过（端到端接线）', async () => {
+  test('applyFill 默认启用时对不匹配模板安全跳过（端到端接线）', { skip: skipOnWindows }, async () => {
     const response = await route.fetch(new Request('http://localhost/api/workbench/ty/export', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ kind: 'detail', projectId: '42', companyIds: '101', restoreFormulas: false, applyFooters: false }),
@@ -67,7 +72,7 @@ try {
     assert.ok(result.results.every(r => r.ok && !r.stages.some(s => String(s).startsWith('safe_fill_rows'))));
     assert.ok(result.results.every(r => r.warnings.some(w => w.includes('自动增删行已暂停'))));
   });
-  test('CLI 返回失败时部分文件不能被当作成功导出', async () => {
+  test('CLI 返回失败时部分文件不能被当作成功导出', { skip: skipOnWindows }, async () => {
     const failedCli = join(root, 'failed-tycpv');
     await writeFile(failedCli, `#!/usr/bin/env python3\nimport os, sys, zipfile\na=sys.argv\nout=a[a.index('-o')+1]\nwith zipfile.ZipFile(os.path.join(out, 'partial.xlsx'), 'w') as z: z.writestr('partial', 'x')\nsys.exit(3)\n`, { mode: 0o755 });
     const previous = process.env.TYCPV_BIN;
@@ -83,7 +88,7 @@ try {
       assert.match(result.error, /可能不完整，未进行后处理/);
     } finally { process.env.TYCPV_BIN = previous; }
   });
-  test('申报表 409 拦截已移除：自动导出走 --skip-fill，手动流程直达文件校验', async () => {
+  test('申报表 409 拦截已移除：自动导出走 --skip-fill，手动流程直达文件校验', { skip: skipOnWindows }, async () => {
     const response = await route.fetch(new Request('http://localhost/api/workbench/ty/export', {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ kind: 'declare', projectId: '42', companyIds: '101' }),

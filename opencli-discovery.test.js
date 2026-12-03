@@ -10,7 +10,10 @@ function fixture(fn) {
   const dir = mkdtempSync(join(tmpdir(), 'opencli-test-'));
   try { return fn(dir); } finally { rmSync(dir, { recursive: true, force: true }); }
 }
-test('PATH search requires an executable and reports absence', () => fixture(dir => {
+// 下面两个用例依赖 POSIX 权限位（chmod 644/755）和符号链接：Windows 上 chmod 不改变「可执行」语义，
+// 且 symlink 需要管理员/开发者模式，故在 win32 上 skip（逻辑本身由其余 win32 用例覆盖）。
+const skipPosix = process.platform === 'win32' ? '依赖 POSIX chmod 权限位 / symlink' : false;
+test('PATH search requires an executable and reports absence', { skip: skipPosix }, () => fixture(dir => {
   const bin = join(dir, 'opencli');
   writeFileSync(bin, ''); chmodSync(bin, 0o644);
   const options = { env: { PATH: dir }, home: join(dir, 'missing'), platform: 'linux' };
@@ -18,7 +21,7 @@ test('PATH search requires an executable and reports absence', () => fixture(dir
   chmodSync(bin, 0o755);
   assert.equal(resolveOpencliBin(options), bin);
 }));
-test('global npm package discovered through PATH symlink', () => fixture(dir => {
+test('global npm package discovered through PATH symlink', { skip: skipPosix }, () => fixture(dir => {
   const root = join(dir, 'lib', 'node_modules', '@jackwener', 'opencli');
   const bindir = join(dir, 'bin');
   mkdirSync(join(root, 'dist', 'src'), { recursive: true }); mkdirSync(bindir);

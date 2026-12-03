@@ -27,8 +27,9 @@ const TYPE_LABEL = { 1: '评估报告', 2: '评估说明', 3: '长投说明' };
  *   opencli 的 `--profile` 是根级 option，必须放在 `browser` 子命令之前才被识别
  *   （rewriteBrowserArgv 只认 browser 前的 leading root flag）。这里在 spawn 前插入。
  */
-export function runOpencli(args, { timeout = 60000, bin, profile } = {}) {
+export function runOpencli(args, { timeout = 60000, bin, profile, spawnImpl } = {}) {
   return new Promise((resolve) => {
+    const spawnFn = typeof spawnImpl === 'function' ? spawnImpl : spawn;
     const exe = bin || resolveOpencliBin();
     if (!exe) { resolve({ code: -1, stdout: '', stderr: 'OPENCLI_NOT_FOUND' }); return; }
     const argv = Array.isArray(args) ? [...args] : [];
@@ -36,7 +37,7 @@ export function runOpencli(args, { timeout = 60000, bin, profile } = {}) {
     let child;
     try {
       const invocation = opencliInvocation(exe, argv);
-      child = spawn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) });
+      child = spawnFn(invocation.exe, invocation.args, { stdio: ['ignore', 'pipe', 'pipe'], ...(process.versions.electron && invocation.exe === process.execPath ? { env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' } } : {}) });
     } catch (e) {
       resolve({ code: -1, stdout: '', stderr: String(e && e.message || e) });
       return;
