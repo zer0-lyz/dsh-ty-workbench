@@ -14,7 +14,7 @@
 | 项 | 值 |
 |---|---|
 | 仓库 | https://github.com/zer0-lyz/dsh-ty-workbench |
-| 交接分支 | `fix/guided-environment-repair`（本地提交，**尚未推送**；领先 main 13 个提交，HEAD `1a97837`） |
+| 交接分支 | `fix/guided-environment-repair`（**已推送 origin**；HEAD `6577ad5`，领先 main 15 个提交；`.github/workflows/windows-acceptance.yml` 因推送 token 缺 `workflow` scope 暂未随分支推送，见下方「CI 工作流」说明） |
 | 基底 | `main`（`e0d1df9`） |
 | 包名 | `@zer0_y/dsh-ty-workbench`（factory id 必须与此一致） |
 | Node 要求 | ≥ 20（DSH 自带运行时即可） |
@@ -24,7 +24,7 @@
 git clone https://github.com/zer0-lyz/dsh-ty-workbench.git
 cd dsh-ty-workbench
 git fetch origin
-git checkout fix/guided-environment-repair   # 若 origin 尚无此分支：交接方推送后再 checkout
+git fetch origin && git checkout fix/guided-environment-repair
 git status   # 必须干净（见下）
 ```
 
@@ -43,9 +43,14 @@ node scripts/check.mjs       # 期望「自检通过（路由 174 条、effect 3
 node --check index.js        # 全量语法检查（可对每个改动文件逐个 --check）
 ```
 
-> 注意：测试夹具已跨平台化（提交 `9711561`）：假 opencli 改为合法 npm shim 目录（`test-support/opencli-fake.mjs`），Windows 走 `opencliInvocation` 真实校验分支；export-cancel 用真实 Python。win32 下**按设计 skip** 的用例：`export-directory.test.js` 全部（产品对 `.cmd` 版 tycpv 按安全策略拒绝，无法构造跨平台假 CLI）、`opencli-discovery.test.js` 的 chmod/symlink 两例、`print-workflow.test.js` 两例。若出现 skip 清单**之外**的失败，**如实记录**用例名与失败信息全文，这本身就是 Windows 验收要抓的差异信号，不要自行改测试去「放水」。
+> 注意：测试夹具已跨平台化（提交 `1332d6d`，原本地 `9711561` 重排后的 SHA）：假 opencli 改为合法 npm shim 目录（`test-support/opencli-fake.mjs`），Windows 走 `opencliInvocation` 真实校验分支；export-cancel 用真实 Python。win32 下**按设计 skip** 的用例：`export-directory.test.js` 全部（产品对 `.cmd` 版 tycpv 按安全策略拒绝，无法构造跨平台假 CLI）、`opencli-discovery.test.js` 的 chmod/symlink 两例、`print-workflow.test.js` 两例。若出现 skip 清单**之外**的失败，**如实记录**用例名与失败信息全文，这本身就是 Windows 验收要抓的差异信号，不要自行改测试去「放水」。
 
-## 3. 交接分支做了什么（13 提交，含下列 11 个 + `509b49f` 文档同步、`9711561` 测试跨平台、`1a97837` 浏览器配置可操作化）
+### CI 工作流（暂未推送）
+`.github/workflows/windows-acceptance.yml`（PR 到 main / 手动触发，windows-latest，Node 20/22，`node --test` + `npm run check`，只读权限，**不发布**）已写好但未随分支推送：GitHub 拒绝无 `workflow` scope 的 OAuth token 创建工作流文件。
+- 交接方处理：`gh auth refresh -h github.com -s workflow` 授权一次后，执行 `git push origin fix/guided-environment-repair-full:fix/guided-environment-repair`（本地分支 `fix/guided-environment-repair-full` 含该文件，与远端分支仅差此一文件）。
+- 在此之前，Windows 验收按本节命令**手动**执行即可，不依赖 CI。
+
+## 3. 交接分支做了什么（15 提交，含下列 11 个 + `509b49f` 文档同步、`1332d6d` 测试跨平台、`e2669e4` 浏览器配置可操作化、`6577ad5` 文档同步）
 
 | 提交 | 内容 | 对 Windows 的关键影响 |
 |---|---|---|
@@ -59,8 +64,8 @@ node --check index.js        # 全量语法检查（可对每个改动文件逐�
 | `087560b` | bogus profile 快速失败（预检 profile-disconnected，<1s 拒绝） | 依赖 opencli daemon `/status` |
 | `19a0bc9` | 本交接文档 | — |
 | `f7f59bf` | 预检接入报告导出/写回 + 收益法通道（opencli-profile.js 共享模块；tysync 原实现迁入） | macOS 真机实测 bogus profile：报告 36ms / 收益法 26ms / 同步 26ms 干净拒绝（原挂 45s）；Windows 需复测 F 项 |
-| `9711561` | 测试夹具跨平台化（假 opencli = 合法 npm shim；export-cancel 用真实 Python；POSIX-only 用例 win32 skip） | Windows 上 `node --test` 可真实跑 spawn 路径；skip 清单见第 2 节 |
-| `1a97837` | 浏览器配置可操作化：profile 持久化 fail-closed、已连接 profile 列表可点选、`/env/fix/start|status` 异步修复（真实安装器进度、15 分钟超时、共享锁）、Settings 显式自检、DSH 新对话草稿入口 | 新增 I/J 两项待实测（见第 4 节末） |
+| `1332d6d` | 测试夹具跨平台化（假 opencli = 合法 npm shim；export-cancel 用真实 Python；POSIX-only 用例 win32 skip） | Windows 上 `node --test` 可真实跑 spawn 路径；skip 清单见第 2 节 |
+| `e2669e4` | 浏览器配置可操作化：profile 持久化 fail-closed、已连接 profile 列表可点选、`/env/fix/start|status` 异步修复（真实安装器进度、15 分钟超时、共享锁）、Settings 显式自检、DSH 新对话草稿入口 | 新增 I/J 两项待实测（见第 4 节末） |
 
 ## 4. Windows 待实测点（逐条，含代码定位）
 
