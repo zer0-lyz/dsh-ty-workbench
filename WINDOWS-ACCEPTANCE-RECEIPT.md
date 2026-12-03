@@ -1,4 +1,4 @@
-# Windows 真机验收回执
+﻿# Windows 真机验收回执
 
 > 依据：`WINDOWS-ACCEPTANCE.md`（唯一验收依据）
 > 被验分支：`fix/environment-and-browser-detection` @ `19a0bc9`（领先 main 10 个提交）
@@ -306,8 +306,8 @@ summary.missing = ["OpenCLI", "tycpv"]
 
 ```
 HOME          = undefined
-USERPROFILE   = C:\Users\<user>
-os.homedir()  = C:\Users\<user>     ← 读 USERPROFILE，不读 HOME
+USERPROFILE   = <用户主目录>
+os.homedir()  = <用户主目录>     ← 读 USERPROFILE，不读 HOME
 ```
 
 后果：`VENV_DIR()` 仍指向真实 `~/.dsh/workbench-venv`，一旦本机真有可用 venv，`fixPython` 直接走「已就绪」短路，用例再也测不到 `python-unavailable`。修复后三条用例全部转绿（`3/3 pass`）。
