@@ -14,7 +14,7 @@
 | 项 | 值 |
 |---|---|
 | 仓库 | https://github.com/zer0-lyz/dsh-ty-workbench |
-| 交接分支 | `fix/guided-environment-repair`（**已推送 origin**；HEAD `6577ad5`，领先 main 15 个提交；`.github/workflows/windows-acceptance.yml` 因推送 token 缺 `workflow` scope 暂未随分支推送，见下方「CI 工作流」说明） |
+| 交接分支 | `fix/guided-environment-repair`（**已推送 origin**；HEAD `a52708a`，领先 main 16 个提交；`.github/workflows/windows-acceptance.yml` 因推送 token 缺 `workflow` scope 暂未随分支推送，见下方「CI 工作流」说明） |
 | 基底 | `main`（`e0d1df9`） |
 | 包名 | `@zer0_y/dsh-ty-workbench`（factory id 必须与此一致） |
 | Node 要求 | ≥ 20（DSH 自带运行时即可） |
@@ -47,10 +47,10 @@ node --check index.js        # 全量语法检查（可对每个改动文件逐�
 
 ### CI 工作流（暂未推送）
 `.github/workflows/windows-acceptance.yml`（PR 到 main / 手动触发，windows-latest，Node 20/22，`node --test` + `npm run check`，只读权限，**不发布**）已写好但未随分支推送：GitHub 拒绝无 `workflow` scope 的 OAuth token 创建工作流文件。
-- 交接方处理：`gh auth refresh -h github.com -s workflow` 授权一次后，执行 `git push origin fix/guided-environment-repair-full:fix/guided-environment-repair`（本地分支 `fix/guided-environment-repair-full` 含该文件，与远端分支仅差此一文件）。
+- 交接方处理：`gh auth refresh -h github.com -s workflow` 授权一次后，执行 `git push origin fix/guided-environment-repair-full:fix/guided-environment-repair`（本地分支 `fix/guided-environment-repair-full` = 本分支 + 提交 `b0960e7`，仅多该一文件）。
 - 在此之前，Windows 验收按本节命令**手动**执行即可，不依赖 CI。
 
-## 3. 交接分支做了什么（15 提交，含下列 11 个 + `509b49f` 文档同步、`1332d6d` 测试跨平台、`e2669e4` 浏览器配置可操作化、`6577ad5` 文档同步）
+## 3. 交接分支做了什么（16 提交，含下列 11 个 + `509b49f` 文档同步、`1332d6d` 测试跨平台、`e2669e4` 浏览器配置可操作化、`6577ad5`/`a52708a` 文档同步）
 
 | 提交 | 内容 | 对 Windows 的关键影响 |
 |---|---|---|
