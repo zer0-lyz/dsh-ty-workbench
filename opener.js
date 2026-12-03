@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { existsSync } from 'node:fs';
 
 /**
  * 把「用系统资源管理器/Finder 打开文件或文件夹」收在一处。
@@ -61,5 +62,15 @@ export function launchShell(cmd, args) {
 
 /** 用资源管理器打开文件夹（或文件）；reveal=true 时在资源管理器里定位并选中 */
 export function openShell(target, reveal) {
-  return launchShell(explorerCmd(), explorerArgs(String(target || ''), !!reveal));
+  const path = String(target || '');
+  // explorer.exe 对不存在的路径只会以退出码 1 静默退出（无 error 事件），
+  // 下面的 600ms 兜底就会把它报成 ok:true —— 用户看到「已打开」但桌面什么也没出现。
+  // 所以交给 shell 之前先自己确认目标存在。
+  if (!path) return Promise.resolve({ ok: false, error: '路径为空' });
+  try {
+    if (!existsSync(path)) return Promise.resolve({ ok: false, error: 'ENOENT: 路径不存在：' + path });
+  } catch (e) {
+    return Promise.resolve({ ok: false, error: 'ENOENT: 路径不可访问：' + path + '（' + ((e && e.message) || e) + '）' });
+  }
+  return launchShell(explorerCmd(), explorerArgs(path, !!reveal));
 }

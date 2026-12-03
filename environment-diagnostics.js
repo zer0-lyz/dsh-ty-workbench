@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { homedir } from 'node:os';
 import { diagnosePythonEnvironmentAsync, probePythonModulesAsync } from './python-environment.js';
 import { diagnoseBrowserChannel } from './browser-discovery.js';
-import { findTycpv, createCliAuth } from './cli-auth.js';
+import { findTycpv, createCliAuth, assertSafeTycpv } from './cli-auth.js';
 
 const SCANNER_MODULES = ['docx', 'openpyxl', 'xlrd', 'fitz'];
 
@@ -70,17 +70,31 @@ export async function diagnoseEnvironment(options = {}) {
   if (tycpvBin) { try { tycpvStatus = createCliAuth().status(); } catch { tycpvStatus = null; } }
   const tycpvInstalled = !!tycpvBin;
   const tycpvAuthenticated = !!(tycpvStatus && tycpvStatus.authenticated);
+  // 可执行性必须一起验：Windows 上 tycpv 若只有 .cmd/.bat 没有原生 exe，
+  // 授权状态完全正常、文件也确实存在，但导出路由会被 assertSafeTycpv 拦下。
+  // 只报「已安装 + 已授权」就是假就绪（面板说就绪、导出必失败）。
+  let tycpvRunnable = false;
+  let tycpvRunError = null;
+  if (tycpvInstalled) {
+    try { assertSafeTycpv(tycpvBin); tycpvRunnable = true; }
+    catch (error) { tycpvRunError = String((error && error.message) || error); }
+  }
   result.tycpv = {
-    ok: tycpvInstalled && tycpvAuthenticated,
+    ok: tycpvInstalled && tycpvAuthenticated && tycpvRunnable,
     installed: tycpvInstalled,
     authenticated: tycpvAuthenticated,
+    runnable: tycpvRunnable,
     binPath: tycpvBin || null,
     reason: !tycpvInstalled
       ? '未找到 tycpv'
-      : (tycpvStatus && tycpvStatus.reason) || (tycpvAuthenticated ? null : 'tycpv 已安装但尚未完成授权'),
+      : (!tycpvRunnable
+        ? 'tycpv 无法安全执行（详见 guidance）'
+        : (tycpvStatus && tycpvStatus.reason) || (tycpvAuthenticated ? null : 'tycpv 已安装但尚未完成授权')),
     guidance: !tycpvInstalled
       ? '天源 CLI 导出需要 tycpv：单独安装并登录，或设置环境变量 TYCPV_BIN 指向 tycpv（Windows 为 tycpv.cmd）。'
-      : (tycpvAuthenticated ? null : 'tycpv 未完成授权：在工作台「天源对接」页点「授权 CLI」，或在终端运行 tycpv login。'),
+      : (!tycpvRunnable
+        ? (tycpvRunError + '。导出与「生成新版本」都用不了，但登录本身仍可用。请让 DeepSeek 用模型排查该路径，或改装原生 exe 版 tycpv 并设置 TYCPV_BIN。')
+        : (tycpvAuthenticated ? null : 'tycpv 未完成授权：在工作台「天源对接」页点「授权 CLI」，或在终端运行 tycpv login。')),
   };
 
   // 4. 扫描依赖（docx/openpyxl/xlrd/fitz）

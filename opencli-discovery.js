@@ -50,26 +50,52 @@ export function resolveOpencliRoot({ env = process.env, platform = process.platf
 
 // Windows .cmd is a shell script: never interpolate arbitrary page JS into cmd.exe.
 // Instead execute the package's declared JS entry directly with the current Node.
+//
+// 兼容两种真实存在的 npm shim 形态（node_modules/.bin 与全局安装都可能是其中任一种）：
+//   1. npm 6 及更早 / 手工改写版：`@echo off` + 两处 `"%~dp0\node_modules\@jackwener\opencli\..."`；
+//   2. npm 7+（cmd-shim 3.x 起）：`@ECHO off` + `GOTO start` + `:find_dp0` + `SET dp0=%~dp0`，
+//      入口只写一次且用 `%dp0%` 而不是 `%~dp0`。
+// 判断依据不是字面量，而是「shim 里出现的那个相对入口」能否解析回同一个包：
+// 取所有 `%~dp0/...` 与 `%dp0%/...` 形式的 JS 入口，去重后必须恰好剩一个，
+// 再 realpath 校验它落在 name === '@jackwener/opencli' 的包根内。
 export function opencliInvocation(bin, args, options = {}) {
   if ((options.platform || process.platform) !== 'win32' || !/\.(cmd|bat)$/i.test(bin)) return { exe: bin, args };
   const unsafe = () => new Error('OPENCLI_UNSAFE_CMD: 无法可靠确定同一 npm 包入口');
   try {
-    // Only accept the npm-generated shim whose two branches name the same
-    // package entry. Never resolve an unrelated global root or run the shim.
     if (!isAbsolute(bin) || !/(?:^|[\\/])opencli\.cmd$/i.test(bin)) throw unsafe();
     const shim = readFileSync(bin, 'utf8');
-    if (!/^@echo off\s*$/im.test(shim)) throw unsafe();
-    const targets = [...shim.matchAll(/"%~dp0\\(node_modules\\@jackwener\\opencli\\[^"\r\n]+\.(?:c?js|mjs))"\s+%\*/gi)].map(m => m[1]);
-    if (targets.length !== 2 || targets[0].toLowerCase() !== targets[1].toLowerCase()) throw unsafe();
-    const root = realpathSync(join(dirname(bin), 'node_modules', '@jackwener', 'opencli'));
+    // 必须确实是 cmd 脚本，避免把任意文本文件当 shim。
+    if (!/^@+echo\s+off\s*$/im.test(shim) && !/GOTO\s+start/i.test(shim)) throw unsafe();
+    // 收集 shim 里所有指向相对入口的 JS 路径。
+    // 两种真实写法：`%~dp0`（npm 6 / 手工 shim，注意它没有结尾的 %）与 `%dp0%`（npm 7+）。
+    const DP0 = /^%(?:~dp0|dp0%)/i;
+    const entries = [...shim.matchAll(/"((?:%~dp0|%dp0%)[\\/][^"\r\n]+?\.(?:c?js|mjs))"/gi)].map(m => m[1]);
+    const uniq = [...new Set(entries.map(e => e.replace(DP0, '').replace(/[\\/]+/g, '\\').toLowerCase()))];
+    if (uniq.length !== 1) throw unsafe();
+    const relEntry = entries[0].replace(DP0, '').replace(/^[\\/]+/, '');
+    // 包根：从 shim 里那个相对入口反推，找 `…\node_modules\@jackwener\opencli` 这一段。
+    // 不能靠「从 shim 所在目录往上走」——npm 全局布局是 <prefix>\opencli.cmd +
+    // <prefix>\node_modules\@jackwener\opencli，pnpm 更是 <prefix>\bin + …\global\v11\<hash>\…，
+    // 两者都不是上级目录直连包根。
+    const startDir = dirname(bin);
+    const segs = relEntry.split(/[\\/]+/).filter(Boolean);
+    let at = -1;
+    for (let i = 0; i + 1 < segs.length; i++) {
+      if (segs[i].toLowerCase() === '@jackwener' && segs[i + 1].toLowerCase() === 'opencli') { at = i; break; }
+    }
+    if (at < 0) throw unsafe();
+    const root = resolve(startDir, ...segs.slice(0, at + 2));
     const pkg = JSON.parse(readFileSync(join(root, 'package.json'), 'utf8'));
-    const entry = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.opencli;
-    if (pkg.name !== '@jackwener/opencli' || typeof entry !== 'string' || isAbsolute(entry) || win32.isAbsolute(entry)) throw unsafe();
-    const file = realpathSync(resolve(root, entry.replace(/\\/g, sep)));
-    const rel = relative(root, file);
-    if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel) || !/\.(?:c?js|mjs)$/i.test(file) || !statSync(file).isFile()) throw unsafe();
-    const shimFile = realpathSync(resolve(dirname(bin), targets[0].replace(/\\/g, sep)));
-    if (file !== shimFile) throw unsafe();
-    return { exe: process.execPath, args: [file, ...args] };
+    const declared = typeof pkg.bin === 'string' ? pkg.bin : pkg.bin?.opencli;
+    if (pkg.name !== '@jackwener/opencli' || typeof declared !== 'string' || isAbsolute(declared) || win32.isAbsolute(declared)) throw unsafe();
+    const declaredFile = realpathSync(resolve(root, declared.replace(/\\/g, sep)));
+    // shim 指向的入口必须**就是**包里声明的那一个入口（防 shim 被改指向包内别的文件）。
+    const shimFile = realpathSync(resolve(startDir, relEntry.replace(/\\/g, sep)));
+    if (shimFile !== declaredFile) throw unsafe();
+    const rel = relative(realpathSync(root), shimFile);
+    if (!rel || rel === '..' || rel.startsWith('..' + sep) || isAbsolute(rel)) throw unsafe();
+    if (!/\.(?:c?js|mjs)$/i.test(shimFile) || !statSync(shimFile).isFile()) throw unsafe();
+    if (!/\.(?:c?js|mjs)$/i.test(declaredFile) || !statSync(declaredFile).isFile()) throw unsafe();
+    return { exe: process.execPath, args: [declaredFile, ...args] };
   } catch { throw unsafe(); }
 }
