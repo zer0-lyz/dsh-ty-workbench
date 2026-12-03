@@ -29,6 +29,7 @@ import * as lib from './library.js';
 import * as kbqa from './kbqa.js';
 import * as scanner from './scanner.js';
 import * as store from './store.js';
+import { browserOptionsFromStore } from './browser-profile-options.js';
 import { planProjectFolders, FIN_STATEMENT_DIR } from './folders.js';
 import { folderTemplateRequest, readFolderTemplate, folderTemplatePlan } from './folder-template.js';
 import { dataToolsRoutes, DATA_TOOLS_REV } from './data-tools.js';
@@ -59,6 +60,26 @@ function rememberExportBatch(dir) {
 }
 // 导出进度快照：前端用随机 jobId 轮询，任务结束即删除。
 const exportProgress = new Map();
+// 环境修复使用宿主内存任务快照，让 UI 可轮询真实阶段；统一锁避免 UI/API 与 MCP 重复启动安装。
+const envFixTasks = new Map();
+let envFixActive = null;
+function rememberEnvFixTask(task) {
+  envFixTasks.set(task.id, task);
+  while (envFixTasks.size > 40) {
+    const removable = [...envFixTasks.values()].find((item) => item.status !== 'running');
+    if (!removable) break;
+    envFixTasks.delete(removable.id);
+  }
+}
+function envFixTargetsFromBody(body) {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return { error: '请求内容必须是 JSON 对象' };
+  const hasTargets = Object.prototype.hasOwnProperty.call(body, 'targets');
+  if (!hasTargets) return { targets: ['python', 'opencli'] };
+  if (!Array.isArray(body.targets) || body.targets.length === 0) return { error: 'targets 必须是非空数组；省略时才使用全部可自动修复项' };
+  const allowed = ['python', 'opencli'];
+  if (body.targets.some((target) => !allowed.includes(target))) return { error: '仅支持修复目标：python / opencli' };
+  return { targets: [...new Set(body.targets)] };
+}
 // 导出取消登记：jobId -> { flag, procs:Set<ChildProcess> }。「终止任务」置 flag 并杀子进程；
 // runTyExport / runManualWorkflow 在每个 await 后与循环边界查 flag，安全收尾（已复制的工作簿保留）。
 const exportCancel = new Map();
@@ -743,14 +764,9 @@ async function captureOnlineFullNodes({ projectId, companyId, reportType, docume
  */
 function hasHostSession() { return tySession.hasSession(); }
 
-/** 读取用户配置的浏览器标识（opencli profile alias/contextId）；未配置返回 undefined。 */
-async function currentBrowserProfile() {
-  try { return (await store.config()).browserProfile; } catch (e) { return undefined; }
-}
-
 /** 组装浏览器通道调用所需的 profile 选项（合并调用方额外选项）。 */
 async function browserOpts(extra) {
-  return { profile: await currentBrowserProfile(), ...(extra || {}) };
+  return browserOptionsFromStore(store, extra);
 }
 
 /** 报告列表：优先宿主 Cookie，没有会话就走浏览器。 */
@@ -3138,26 +3154,68 @@ export function apply(ctx) {
       },
     },
     {
+      // 异步修复任务：保留旧 /env/fix 兼容，同时向设置页回传真实阶段日志（不是估算百分比）。
+      path: PREFIX + '/env/fix/start', methods: ['POST'], fetch: async (req) => {
+        let body = {};
+        try { const raw = await req.text(); if (raw) body = JSON.parse(raw); }
+        catch { return json({ ok: false, error: '请求 JSON 无效' }, 400); }
+        const parsed = envFixTargetsFromBody(body);
+        if (parsed.error) return json({ ok: false, error: parsed.error }, 400);
+        if (envFixActive) return json({ ok: false, error: '已有环境修复任务正在运行，请等待完成后再试', code: 'ENV_FIX_BUSY' }, 409);
+        const controller = new AbortController();
+        const task = { id: randomUUID(), status: 'running', targets: parsed.targets, progress: [], startedAt: new Date().toISOString(), result: null, error: null };
+        envFixActive = { taskId: task.id, controller };
+        rememberEnvFixTask(task);
+        const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
+        Promise.resolve().then(async () => {
+          try {
+            const result = await runEnvironmentFix({
+              targets: parsed.targets,
+              signal: controller.signal,
+              onProgress: ({ target, message }) => {
+                const entry = { target: String(target || ''), message: String(message || '').slice(0, 1200), at: new Date().toISOString() };
+                task.progress.push(entry);
+                if (task.progress.length > 30) task.progress.splice(0, task.progress.length - 30);
+              },
+            });
+            task.result = result;
+            task.status = result.ok ? 'succeeded' : 'failed';
+          } catch (error) {
+            task.error = String(error && error.message || error);
+            task.status = 'failed';
+          } finally {
+            task.finishedAt = new Date().toISOString();
+            clearTimeout(timer);
+            if (envFixActive && envFixActive.taskId === task.id) envFixActive = null;
+          }
+        });
+        return json({ ok: true, taskId: task.id, status: task.status }, 202);
+      },
+    },
+    {
+      path: PREFIX + '/env/fix/status', methods: ['GET'], fetch: async (req) => {
+        const taskId = new URL(req.url, 'http://127.0.0.1').searchParams.get('taskId') || '';
+        const task = envFixTasks.get(taskId);
+        if (!task) return json({ ok: false, error: '修复任务不存在或已过期' }, 404);
+        return json({ ok: true, taskId: task.id, status: task.status, targets: task.targets, progress: task.progress, result: task.result, error: task.error, startedAt: task.startedAt, finishedAt: task.finishedAt || null });
+      },
+    },
+    {
       // 一键修复：只自动补「运行环境」这一层（隔离 venv 装后处理依赖 + 全局装 OpenCLI）。
       // 不碰 tycpv 安装/登录、浏览器登录、验证码、地图凭据——那些是用户自己的授权。
       // 见 fix-environment.js 的边界说明。
       path: PREFIX + '/env/fix', methods: ['POST'], fetch: async (req) => {
-        let targets = ['python', 'opencli'];
-        try {
-          const raw = await req.text();
-          if (raw) {
-            const body = JSON.parse(raw);
-            if (Array.isArray(body.targets) && body.targets.length) {
-              const allowed = ['python', 'opencli'];
-              const want = body.targets.filter((t) => allowed.includes(t));
-              if (want.length !== body.targets.length) return json({ ok: false, error: '仅支持修复目标：python / opencli' }, 400);
-              targets = want;
-            }
-          }
-        } catch (e) {
-          return json({ ok: false, error: '请求体不是合法 JSON' }, 400);
-        }
+        let body = {};
+        try { const raw = await req.text(); if (raw) body = JSON.parse(raw); }
+        catch { return json({ ok: false, error: '请求体不是合法 JSON' }, 400); }
+        const parsed = envFixTargetsFromBody(body);
+        if (parsed.error) return json({ ok: false, error: parsed.error }, 400);
+        if (envFixActive) return json({ ok: false, error: '已有环境修复任务正在运行，请等待完成后再试', code: 'ENV_FIX_BUSY' }, 409);
+        const targets = parsed.targets;
+        const lock = { taskId: randomUUID(), controller: null };
+        envFixActive = lock;
         const controller = new AbortController();
+        lock.controller = controller;
         // pip 装 4 个包 + 全局 npm 安装可能较慢，上限 15 分钟。
         const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
         try {
@@ -3167,6 +3225,7 @@ export function apply(ctx) {
           return json({ ok: false, error: String(e.message || e) }, 500);
         } finally {
           clearTimeout(timer);
+          if (envFixActive === lock) envFixActive = null;
         }
       },
     },
@@ -3394,6 +3453,8 @@ export function apply(ctx) {
               if (!['current', 'refresh'].includes(it.mode)) return json({ ok: false, error: 'mode 必须为 current 或 refresh' }, 400);
             }
 
+            // Fail closed before creating an output directory or starting an export job.
+            const browserOptions = await browserOpts();
             let outDir = '';
             if (b.outputDir) {
               if (typeof b.outputDir !== 'string' || !isAbsolute(b.outputDir)) return json({ ok: false, error: '输出目录必须是绝对路径' }, 400);
@@ -3419,7 +3480,7 @@ export function apply(ctx) {
                 }
                 const r = await rb.exportReports({
                   projectId, items: normItems,
-                  ...(await browserOpts()),
+                  ...browserOptions,
                   onLog: (m) => { const cur = exportProgress.get(jobId); if (cur) setProg({ ...cur, at: Date.now(), logs: [...(cur.logs || []), m].slice(-200) }); },
                 });
                 if (!r || !r.ok) {
@@ -5983,8 +6044,14 @@ export function apply(ctx) {
       output: { schema: outSchema, render: (_a, v) => text(v) },
       async execute(args) {
         const a = args && typeof args === 'object' ? args : {};
-        const targets = Array.isArray(a.targets) && a.targets.length ? a.targets : ['python', 'opencli'];
+        const parsed = envFixTargetsFromBody(a);
+        if (parsed.error) return { ok: false, error: parsed.error };
+        if (envFixActive) return { ok: false, error: '已有环境修复任务正在运行，请等待完成后再试', code: 'ENV_FIX_BUSY' };
+        const targets = parsed.targets;
+        const lock = { taskId: randomUUID(), controller: null };
+        envFixActive = lock;
         const controller = new AbortController();
+        lock.controller = controller;
         const timer = setTimeout(() => controller.abort(), 15 * 60 * 1000);
         try {
           return await runEnvironmentFix({ targets, signal: controller.signal });
@@ -5992,6 +6059,7 @@ export function apply(ctx) {
           return { ok: false, error: String((e && e.message) || e) };
         } finally {
           clearTimeout(timer);
+          if (envFixActive === lock) envFixActive = null;
         }
       },
     }));

@@ -130,6 +130,7 @@ function cmpVersion(a, b) {
  *   daemon: { status: 'running'|'not-running'|'unknown'|'unchecked', detail },
  *   extension: { status: 'connected'|'not-connected'|'unknown'|'unchecked', detail },
  *   profiles: [{ id, alias, connected }],
+ *   profilesChecked: boolean,     // true only if `opencli profile list` exits 0; [] alone does not mean an empty list
  *   browserKind: null,            // 无法从 opencli 可靠取得，恒为 null，避免误导
  *   ok: boolean,                  // 仅当 runnable && daemon.running && extension.connected
  *   checked: boolean,             // 是否真的执行了只读探测（false 表示连 opencli 都没有）
@@ -138,16 +139,17 @@ function cmpVersion(a, b) {
  */
 export async function diagnoseBrowserChannel(options = {}) {
   const signal = options.signal;
+  const probe = options.probe || runOpencliProbe;
   const bin = options.bin || resolveOpencliBin();
   const root = options.root || resolveOpencliRoot();
-  const base = { bin, root, version: null, runnable: false, daemon: null, extension: null, profiles: [], browserKind: null, ok: false, checked: false, guidance: null };
+  const base = { bin, root, version: null, runnable: false, daemon: null, extension: null, profiles: [], profilesChecked: false, browserKind: null, ok: false, checked: false, guidance: null };
 
   if (!bin) {
     return { ...base, guidance: '浏览器通道需要 OpenCLI。可在 DSH 设置 → 浏览器代理 一键启动（会自动装 daemon/扩展/opencli），或 `npm i -g @jackwener/opencli` 后确保 daemon 运行、扩展已连接。' };
   }
 
   // 1. 可执行性 + 版本（只读）
-  const v = await runOpencliProbe(['--version'], { bin, signal, timeout: options.timeout ?? 15000 });
+  const v = await probe(['--version'], { bin, signal, timeout: options.timeout ?? 15000 });
   if (signal?.aborted) return { ...base, checked: false, guidance: '（已取消）' };
   const version = v.code === 0 ? parseVersion(v.stdout) : null;
   const runnable = v.code === 0 && !!version;
@@ -157,7 +159,7 @@ export async function diagnoseBrowserChannel(options = {}) {
   // 2. daemon（只读）
   let daemon = { status: 'unchecked', detail: null };
   if (runnable) {
-    const ds = await runOpencliProbe(['daemon', 'status'], { bin, signal, timeout: options.timeout ?? 15000 });
+    const ds = await probe(['daemon', 'status'], { bin, signal, timeout: options.timeout ?? 15000 });
     if (signal?.aborted) return { ...base, daemon: { status: 'unchecked', detail: '（已取消）' }, guidance: '（已取消）' };
     const status = parseDaemonStatus(textOf(ds));
     daemon = { status, detail: status === 'unknown' ? (textOf(ds).trim().slice(0, 200) || null) : null };
@@ -169,7 +171,7 @@ export async function diagnoseBrowserChannel(options = {}) {
   // 3. doctor（只读；扩展与连通性的权威来源）
   let extension = { status: 'unchecked', detail: null };
   if (runnable) {
-    const dr = await runOpencliProbe(['doctor'], { bin, signal, timeout: options.timeout ?? 20000 });
+    const dr = await probe(['doctor'], { bin, signal, timeout: options.timeout ?? 20000 });
     if (signal?.aborted) return { ...base, extension: { status: 'unchecked', detail: '（已取消）' }, guidance: '（已取消）' };
     const parsed = parseDoctor(textOf(dr));
     if (parsed.extensionConnected) extension = { status: 'connected', detail: null };
@@ -182,9 +184,12 @@ export async function diagnoseBrowserChannel(options = {}) {
 
   // 4. profiles（参考信息；与 doctor 可能不一致，仅展示）
   if (runnable) {
-    const pl = await runOpencliProbe(['profile', 'list'], { bin, signal, timeout: options.timeout ?? 15000 });
-    if (signal?.aborted) return { ...base, guidance: '（已取消）' };
-    if (pl.code === 0) base.profiles = parseProfiles(textOf(pl));
+    const pl = await probe(['profile', 'list'], { bin, signal, timeout: options.timeout ?? 15000 });
+    if (signal?.aborted) return { ...base, profilesChecked: false, guidance: '（已取消）' };
+    if (pl.code === 0) {
+      base.profiles = parseProfiles(textOf(pl));
+      base.profilesChecked = true;
+    }
   }
 
   base.checked = true;

@@ -9528,7 +9528,7 @@ window.__ModuleLoader__.load({
     }
 
     // ---------- 环境自检清单：逐项给出状态与可操作引导 ----------
-    function EnvChecklist({ diag, onRefresh, onFix, fixBusy, onAgentFix, agentBusy }) {
+    function EnvChecklist({ diag, onRefresh, onFix, fixBusy, fixTarget, fixProgress, onAgentFix, agentBusy, onOpenGuide }) {
       const ROWS = [
         { key: 'python', title: 'Python + openpyxl（表格导出后处理）' },
         { key: 'opencli', title: 'OpenCLI（浏览器通道 / 抓取）' },
@@ -9554,26 +9554,47 @@ window.__ModuleLoader__.load({
           const b = block(r.key);
           const ok = b && b.ok;
           return h('div', { key: r.key, style: { display: 'flex', gap: 10, alignItems: 'flex-start', padding: '8px 0', borderTop: '1px solid var(--dsw-alias-border-l1,#e3e6e8)' } },
-            h('span', { className: 'wb-tag ' + (ok ? 'green' : 'warn'), style: { flex: '0 0 auto', marginTop: 1 } }, ok ? '就绪' : '待配置'),
+            h('span', { className: 'wb-tag ' + (ok ? 'green' : 'warn'), style: { flex: '0 0 auto', marginTop: 1 } }, ok ? '就绪' : (b ? '未就绪' : '待检测')),
             h('div', { style: { flex: 1, minWidth: 0 } },
               h('div', { className: 't' }, r.title),
               ok ? null : guideLine(r.key),
+              r.key === 'opencli' && !ok ? h('div', { className: 'wb-hint', style: { marginTop: 4 } }, 'OpenCLI 程序/daemon 已安装不代表浏览器已连接；扩展连接后才会出现可选 profile。安装扩展并在 Chrome 中启用后，回到此处重新检测。') : null,
               metaLine(r.key),
             ),
+            ['python', 'opencli'].includes(r.key) && !ok
+              ? h(Btn, { className: 'sm', disabled: fixBusy, onClick: () => onFix && onFix([r.key]) }, fixBusy && fixTarget === r.key ? '正在修复…' : '单项修复')
+              : r.key === 'scanner' && !ok
+                ? h(Btn, { className: 'sm', disabled: fixBusy, onClick: () => onFix && onFix(['python']) }, fixBusy && fixTarget === 'python' ? '正在修复…' : '修复解析依赖')
+                : null,
           );
         }),
         (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
           ? h('p', { className: 'wb-hint', style: { margin: '8px 0 0' } }, '未就绪：' + diag.summary.missing.join('、') + '。补齐后可点「重新检测」。')
           : null,
         h('div', { style: { marginTop: 8, display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-          h(Btn, { className: 'sm', onClick: onRefresh }, '重新检测'),
+          h(Btn, { className: 'sm', disabled: !!fixBusy, onClick: onRefresh }, '重新检测'),
           (diag && diag.summary && diag.summary.missing && diag.summary.missing.some(x => ['Python+openpyxl', 'OpenCLI', '扫描依赖'].includes(x)))
-            ? h(Btn, { className: 'sm', variant: 'pri', disabled: fixBusy, onClick: () => onFix && onFix(['python', 'opencli']) }, fixBusy ? '正在修复…' : '一键修复运行环境')
+            ? h(Btn, { className: 'sm', variant: 'pri', disabled: fixBusy, onClick: () => onFix && onFix(['python', 'opencli']) }, fixBusy ? '修复正在执行（完成后自动复检）…' : '一键修复所有可自动处理项')
+            : null,
+          (diag && diag.opencli && !diag.opencli.ok)
+            ? h(Btn, { className: 'sm', disabled: fixBusy, onClick: () => { try { window.open('chrome://extensions', '_blank'); } catch (_) {} } }, '打开 Chrome 扩展管理页')
+            : null,
+          (diag && diag.opencli && !diag.opencli.ok)
+            ? h(Btn, { className: 'sm', onClick: () => { try { window.open('https://github.com/jackwener/OpenCLI/releases', '_blank', 'noopener,noreferrer'); } catch (_) {} } }, '查看 OpenCLI 安装/扩展发布页')
+            : null,
+          (diag && diag.opencli && !diag.opencli.ok)
+            ? h(Btn, { className: 'sm', disabled: agentBusy, onClick: () => onOpenGuide && onOpenGuide() }, '在新对话打开配置指引')
             : null,
           (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
             ? h(Btn, { className: 'sm', disabled: agentBusy, onClick: () => onAgentFix && onAgentFix(diag.summary.missing.map(x => ({ 'Python+openpyxl': 'python', 'OpenCLI': 'opencli', 'tycpv': 'tycpv', '扫描依赖': 'scanner' }[x]))) }, agentBusy ? '正在询问…' : '交给模型排障')
             : null,
         ),
+        fixBusy ? h('div', { className: 'wb-hint', role: 'status', style: { margin: '8px 0 0' } },
+          h('div', null, '正在执行修复，可能需要数分钟；以下为安装器实际回传步骤（不提供百分比估算）。完成后会自动重新检测。'),
+          fixProgress && fixProgress.length
+            ? h('ol', { style: { margin: '6px 0 0', paddingLeft: 20 } }, fixProgress.slice(-8).map((entry, i) => h('li', { key: entry.at + ':' + i }, (entry.target ? entry.target + '：' : '') + entry.message)))
+            : h('div', { style: { marginTop: 4 } }, '正在启动安装器，等待第一条状态回传…'),
+        ) : null,
         (diag && diag.summary && diag.summary.missing && diag.summary.missing.length)
           ? h('p', { className: 'wb-hint', style: { margin: '8px 0 0' } },
             '「交给模型排障」只把上面自检的「状态 + 缺项」脱敏后发给模型（不含路径、目录、项目数据或凭据），返回可核对的建议，不会自动执行任何命令。')
@@ -9651,31 +9672,43 @@ window.__ModuleLoader__.load({
         } catch (e) { toast('保存失败：' + ((e && e.message) || e), 'danger'); }
         setDirBusy(false);
       };
-      // 从环境自检里取 opencli 探测到的 profile 清单（若已检测），展示可选目标；
-      // 检测不到时不再整个隐藏——始终渲染本区块：有 profile 给可选按钮，
-      // 没有 profile 给「为什么没有」的引导（opencli 只能枚举已连接的浏览器上下文，
-      // 无扩展/未开浏览器的环境列表为空是预期，不是 UI 故障）。
+      // 从环境自检里取 opencli 探测到的 profile 清单；profilesChecked 单独区分
+      // 「成功查询但未解析到条目」和「未执行/查询失败」，空数组本身不代表无上下文。
+      // 检测不到时仍展示引导并保留手动填写入口。
       const browserProfilePicker = () => {
-        const pro = envDiag && envDiag.opencli && Array.isArray(envDiag.opencli.profiles) ? envDiag.opencli.profiles : [];
-        const checked = !!(envDiag && envDiag.opencli && envDiag.opencli.checked);
+        const opencliDiag = envDiag && envDiag.opencli;
+        const profileEntries = opencliDiag && Array.isArray(opencliDiag.profiles) ? opencliDiag.profiles : [];
+        const pro = profileEntries.filter(p => p && p.connected === true);
+        const disconnectedCount = profileEntries.filter(p => p && p.connected === false).length;
+        const profilesChecked = !!(opencliDiag && opencliDiag.profilesChecked);
         const label = p => p.alias || p.id;
         const cur = (profileDraft || '').trim();
         return h('div', { className: 'wb-hint', style: { marginBottom: 8 } },
+          dirInfo && dirInfo.browserProfileError
+            ? h('div', { style: { marginBottom: 4, color: 'var(--dsw-error,#b42318)' } }, '配置读取失败，无法确认已保存的 profile。为避免静默切回默认，浏览器操作会报错；修复本地工作台配置文件后再重试。')
+            : null,
           pro.length
             ? [
-                h('div', { key: 't', style: { marginBottom: 4 } }, '检测到的可用浏览器上下文（点击填入）：'),
+                h('div', { key: 't', style: { marginBottom: 4 } }, '检测到的已连接浏览器上下文（连接状态仅供参考，最终以 doctor 为准；点击填入）：'),
                 h('div', { key: 'b', style: { display: 'flex', gap: 6, flexWrap: 'wrap' } },
                   pro.map(p => h('button', {
                     key: p.id, type: 'button', className: 'wb-btn sm',
                     style: cur === String(p.id) || (p.alias && cur === String(p.alias)) ? { outline: '2px solid var(--dsw-alias-primary,#2f6fed)' } : {},
                     onClick: () => setProfileDraft(p.alias || String(p.id)),
-                  }, label(p) + (p.connected ? '（已连接）' : ''))),
+                  }, label(p) + '（已连接）')),
                 ),
+                disconnectedCount > 0 ? h('div', { key: 'd', style: { marginTop: 4 } }, `另有 ${disconnectedCount} 个上下文被报告为未连接，未作为可选目标。`) : null,
               ]
             : h('div', { style: { marginBottom: 4 } },
-                checked
-                  ? '未检测到任何已连接的浏览器上下文。请先：① 打开 Chrome（或装了 OpenCLI 扩展的浏览器）；② 确认扩展已启用并连接 daemon（chrome://extensions）；③ 点下方「重新检测」。之后这里会列出可选的浏览器上下文；也可以直接手填 profile 别名或 contextId。'
-                  : '浏览器上下文列表需要先跑一次「运行环境自检」（下方按钮）来枚举；也可以直接手填 profile 别名或 contextId。'),
+                profilesChecked
+                  ? profileEntries.length > 0
+                    ? `profile list 查询成功，但未发现已连接的可选上下文（${disconnectedCount} 个条目被报告为未连接）。请确认浏览器与扩展状态后点「重新检测」，或直接手填 profile 别名/contextId。`
+                    : 'profile list 命令返回成功，但未解析到任何上下文；可能当前没有已连接上下文，也可能 OpenCLI 输出格式变化。请确认浏览器与扩展状态后点「重新检测」，或直接手填 profile 别名/contextId。'
+                  : opencliDiag && opencliDiag.runnable === true
+                    ? 'OpenCLI profile list 未能成功返回，无法判断当前是否有可用上下文。请查看上方状态并重试「重新检测」；也可以直接手填 profile 别名/contextId。'
+                    : opencliDiag
+                      ? 'OpenCLI 当前不可执行，尚未查询 profile list。请先按上方 OpenCLI 状态完成配置，再重新检测；也可以直接手填 profile 别名/contextId。'
+                      : '尚未运行环境自检，无法读取浏览器上下文列表。请运行下方「重新检测」；也可以直接手填 profile 别名/contextId。'),
         );
       };
       const saveNow = async () => {
@@ -9709,18 +9742,34 @@ window.__ModuleLoader__.load({
         } catch (e) { setEnvErr(((e && e.message) || e) || '自检失败'); }
         finally { setEnvBusy(false); }
       };
-      useEffect(() => { runEnvDiag(); }, []);
       // 一键修复：POST /env/fix，只自动补运行环境（python 后处理依赖 + opencli）。
       const [fixBusy, setFixBusy] = useState(false);
+      const [fixTarget, setFixTarget] = useState('');
       const [fixInfo, setFixInfo] = useState('');
+      const [fixProgress, setFixProgress] = useState([]);
       const runEnvFix = async (targets) => {
-        setFixBusy(true); setFixInfo('');
+        if (fixBusy) return;
+        setFixBusy(true); setFixTarget(targets.length === 1 ? targets[0] : 'all'); setFixInfo(''); setFixProgress([]);
         try {
-          const r = await fetch(PREFIX + '/env/fix', {
+          const startResponse = await fetch(PREFIX + '/env/fix/start', {
             method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ targets }),
           });
-          const d = await r.json().catch(() => ({}));
-          if (!r.ok || (d.ok === false && d.error)) throw new Error(d.error || ('HTTP ' + r.status));
+          const started = await startResponse.json().catch(() => ({}));
+          if (!startResponse.ok || !started.taskId) throw new Error(started.error || ('HTTP ' + startResponse.status));
+          const deadline = Date.now() + 15 * 60 * 1000 + 10000;
+          let snapshot = null;
+          while (Date.now() < deadline) {
+            const statusResponse = await fetch(PREFIX + '/env/fix/status?taskId=' + encodeURIComponent(started.taskId), { cache: 'no-store' });
+            snapshot = await statusResponse.json().catch(() => ({}));
+            if (!statusResponse.ok || !snapshot.ok) throw new Error(snapshot.error || ('读取修复状态失败：HTTP ' + statusResponse.status));
+            setFixProgress(Array.isArray(snapshot.progress) ? snapshot.progress : []);
+            if (snapshot.status === 'succeeded' || snapshot.status === 'failed') break;
+            await new Promise(resolve => setTimeout(resolve, 500));
+          }
+          if (!snapshot || (snapshot.status !== 'succeeded' && snapshot.status !== 'failed')) throw new Error('等待修复结果超时；请先重新检测确认实际环境状态，勿重复启动安装。');
+          const d = snapshot.result || { ok: false, error: snapshot.error || '修复任务未返回结果' };
+          if (snapshot.error && !d.error) d.error = snapshot.error;
+          if (d.error && d.ok === false) throw new Error(d.error);
           // 失败信息可能藏在各目标的结果里（reason + log），不能只读顶层 d.error。
           const problems = [];
           const targetName = { python: 'Python', opencli: 'OpenCLI' };
@@ -9748,7 +9797,39 @@ window.__ModuleLoader__.load({
           setFixInfo('修复失败：' + ((e && e.message) || e));
           toast('修复失败：' + ((e && e.message) || e), 'danger');
         }
-        finally { setFixBusy(false); }
+        finally { setFixBusy(false); setFixTarget(''); }
+      };
+      const openBrowserGuide = () => {
+        const diagnostic = envDiag && envDiag.opencli;
+        const stateLabel = value => ({ running: '运行中', 'not-running': '未运行', unknown: '未知', unchecked: '未检查' }[value] || '未知');
+        const runnableText = diagnostic && typeof diagnostic.runnable === 'boolean'
+          ? (diagnostic.runnable ? '是' : '否')
+          : '未知';
+        const profileEntries = diagnostic && diagnostic.profilesChecked === true && Array.isArray(diagnostic.profiles)
+          ? diagnostic.profiles
+          : null;
+        const connectedCount = profileEntries ? profileEntries.filter(p => p && p.connected === true).length : null;
+        const disconnectedCount = profileEntries ? profileEntries.filter(p => p && p.connected === false).length : null;
+        const profileListSummary = profileEntries
+          ? `profile list查询成功；已连接条目数=${connectedCount}；未连接条目数=${disconnectedCount}`
+          : diagnostic && diagnostic.runnable === true
+            ? 'profile list未成功返回或未能读取，连接数量未知'
+            : 'profile list未执行（OpenCLI不可执行或状态未确认），连接数量未知';
+        const diagSummary = diagnostic
+          ? `OpenCLI可执行=${runnableText}；daemon=${stateLabel(diagnostic.daemon && diagnostic.daemon.status)}；扩展=${stateLabel(diagnostic.extension && diagnostic.extension.status)}；${profileListSummary}`
+          : '尚无自检结果';
+        const prompt = `请引导我完成个人工作台的 OpenCLI 浏览器连接配置。当前工作台最近一次自检摘要（可能过时；不含路径、profile ID、文件或凭据）：${diagSummary}。请先解释应如何确认浏览器和 Browser Bridge 扩展状态，再按摘要给出逐步、安全的排查和验证方法；不要预设扩展未连接或 profile 列表为空。不要要求我提供密码、Cookie、验证码或 API 密钥，也不要声称你已替我安装扩展或完成授权。检测状态可能已经变化，提醒我可回到工作台点击“重新检测”。`;
+        try {
+          const workspace = appCtx && typeof appCtx.get === 'function' ? appCtx.get('uiWorkspace') : null;
+          if (!workspace || typeof workspace.startSession !== 'function') {
+            setAgentFixInfo('当前 DSH 未提供 uiWorkspace 新对话草稿服务；这不等于 Browser Bridge 未连接。可点本页自检按钮检查浏览器，或按本页步骤手动配置。');
+            return;
+          }
+          workspace.startSession(undefined, { prompt, whenDraftExists: 'append' });
+          setAgentFixInfo('已请求打开新对话并准备配置指引草稿；该草稿不会自动发送，请在新对话检查后手动发送。');
+        } catch (e) {
+          setAgentFixInfo('无法打开新对话：' + ((e && e.message) || e) + '。可继续按页面指引手动配置。');
+        }
       };
       // 交给模型排障：只把 targets 白名单发后端 /env/agent-fix（后端自行重跑诊断并脱敏），
       // 模型返回「可核对」的修复建议。不自动执行任何建议。
@@ -9857,9 +9938,13 @@ window.__ModuleLoader__.load({
         h('div', { className: 'wb-hint', style: { lineHeight: 1.9 } },
           '浏览器通道用 opencli 驱动你的浏览器；这里填 opencli 的 profile（别名或 contextId）以指定用哪个浏览器上下文。',
           h('br'),
+          '已保存的 profile 会用于工作台后续浏览器通道；环境自检中的 profile list 只用于列出检测到的上下文，不会改写当前选择。',
+          h('br'),
+          '如果选定上下文不可用，工作台会报告错误而不会静默切回默认 profile；可重新检测或点击“恢复默认”切回自动选择。',
+          h('br'),
           '工作台本身不区分 Chrome / Edge 品牌——实际用哪个浏览器，取决于 opencli 扩展装在了哪个浏览器上。留空则用 opencli 的默认浏览器。',
           h('br'),
-          '注意：保存成功只表示配置已记录，不等于该 profile 一定存在、已连接或已生效——以「运行环境自检」里 OpenCLI 的实时状态为准。',
+          '注意：保存成功只表示配置已记录，不等于该 profile 一定存在、已连接或已生效。需验证时请点上方「重新检测」，并以 OpenCLI 当前状态为准。',
         ),
         Sub('通知'),
         h('div', { className: 'wb-row', style: { marginBottom: 0 } },
@@ -9869,13 +9954,15 @@ window.__ModuleLoader__.load({
         Sub('运行环境自检'),
         h('div', { className: 'wb-hint', style: { marginBottom: 8 } },
           '新装后有些功能需要本机环境或登录授权。这里一次性体检并给出怎么补齐，全部就绪即可开箱使用。'),
+        h('p', { className: 'wb-hint', style: { margin: '0 0 8px' } },
+          '自检由你手动启动。点击后 OpenCLI 的 status/doctor 探测可能自动启动 daemon，并触发扩展重新连接；这不代表安装软件或完成授权，页面展示的是探测后的状态。'),
         envBusy
           ? h('p', { className: 'wb-hint' }, '正在检测运行环境…')
           : envErr
             ? h('div', { className: 'wb-alert danger', style: { marginBottom: 8 } }, '自检失败：' + envErr + h('br'), h('button', { className: 'wb-btn', type: 'button', onClick: runEnvDiag }, '重试'))
             : envDiag
-              ? h(EnvChecklist, { diag: envDiag, onRefresh: runEnvDiag, onFix: runEnvFix, fixBusy, onAgentFix: runAgentFix, agentBusy: agentFixBusy })
-              : null,
+              ? h(EnvChecklist, { diag: envDiag, onRefresh: runEnvDiag, onFix: runEnvFix, fixBusy, fixTarget, fixProgress, onAgentFix: runAgentFix, agentBusy: agentFixBusy, onOpenGuide: openBrowserGuide })
+              : h(Btn, { className: 'sm', disabled: envBusy, onClick: runEnvDiag }, '运行自检'),
         fixInfo ? h('p', { className: 'wb-hint', style: { marginTop: 6 } }, fixInfo) : null,
         agentFixInfo
           ? h('div', { className: 'wb-hint', style: { marginTop: 8, whiteSpace: 'pre-wrap', lineHeight: 1.8, maxHeight: 360, overflow: 'auto', borderTop: '1px solid var(--dsw-alias-border-l1,#e3e6e8)', paddingTop: 8 } }, agentFixInfo)

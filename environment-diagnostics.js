@@ -59,6 +59,7 @@ export async function diagnoseEnvironment(options = {}) {
     daemon: browser.daemon,
     extension: browser.extension,
     profiles: browser.profiles,
+    profilesChecked: browser.profilesChecked,
     browserKind: browser.browserKind,
     guidance: browser.guidance,
   };

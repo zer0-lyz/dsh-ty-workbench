@@ -44,6 +44,7 @@
     "fix-environment.js",
     "opencli-discovery.js",
     "opencli-profile.js",
+    "browser-profile-options.js",
     "browser-discovery.js",
     "resources/print-format-skills/**",
     "tianyuan-web.js",

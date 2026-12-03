@@ -45,9 +45,12 @@ function normalizeDir(dir) {
 async function readConfigFile() {
   try {
     const j = JSON.parse(await readFile(configFile(), 'utf8'));
-    return j && typeof j === 'object' ? j : {};
+    if (!j || typeof j !== 'object' || Array.isArray(j)) {
+      return { value: {}, error: new Error('工作台配置格式错误：根节点必须是 JSON 对象') };
+    }
+    return { value: j, error: null };
   } catch (e) {
-    return {};
+    return { value: {}, error: e && e.code === 'ENOENT' ? null : e };
   }
 }
 
@@ -56,7 +59,7 @@ async function readConfigFile() {
  * 优先级都是 配置文件（用户选的） > 环境变量（只当默认值，测试用） > 内置默认值。
  */
 export async function config() {
-  const j = await readConfigFile();
+  const { value: j, error: configReadError } = await readConfigFile();
   const cfgDir = normalizeDir(j && j.dir);
   const envDir = normalizeDir(process.env.DSH_WORKBENCH_DATA_DIR);
   const cfgProjects = normalizeDir(j && j.projectsDir);
@@ -67,6 +70,7 @@ export async function config() {
     projectsDir: cfgProjects || envProjects || DEFAULT_PROJECTS_DIR,
     projectsSource: cfgProjects ? 'config' : (envProjects ? 'env' : 'default'),
     browserProfile: normalizeBrowserProfile(j && j.browserProfile),
+    browserProfileError: configReadError ? '无法读取工作台配置，浏览器 profile 无法确认：' + (configReadError.message || configReadError) : undefined,
   };
 }
 
@@ -77,7 +81,8 @@ function normalizeBrowserProfile(v) {
 }
 
 async function writeConfig(patch) {
-  const cur = await readConfigFile();
+  const { value: cur, error } = await readConfigFile();
+  if (error) throw new Error('工作台配置文件无法读取，拒绝覆盖：' + (error.message || error));
   const next = {
     ...cur,
     ...patch,
@@ -97,7 +102,7 @@ async function ensureDir(dir) {
 
 /** 目录信息（给「设置」页显示）；顺带把目录建出来，避免用户第一次写盘才发现路径不存在 */
 export async function info() {
-  const { dir, source, projectsDir, projectsSource, browserProfile } = await config();
+  const { dir, source, projectsDir, projectsSource, browserProfile, browserProfileError } = await config();
   const file = dataPath(dir);
   let exists = false, savedAt = null, bytes = 0, dirExists = false, error = '';
   try {
@@ -121,6 +126,7 @@ export async function info() {
     ok: !error, dir, source, defaultDir: DEFAULT_DIR, file, dirExists, exists, bytes, savedAt, error,
     projectsDir, projectsSource, defaultProjectsDir: DEFAULT_PROJECTS_DIR, projectsDirExists, projectsError,
     browserProfile,
+    browserProfileError,
   };
 }
 
@@ -159,7 +165,8 @@ export async function setBrowserProfile(profile) {
   try {
     if (v) await writeConfig({ browserProfile: v });
     else {
-      const cur = await readConfigFile();
+      const { value: cur, error } = await readConfigFile();
+      if (error) throw new Error('工作台配置文件无法读取，拒绝覆盖：' + (error.message || error));
       const next = { ...cur };
       delete next.browserProfile;
       next.at = new Date().toISOString();
