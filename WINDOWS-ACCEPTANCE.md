@@ -1,7 +1,7 @@
 # Windows 新机验收清单 · 交接文档
 
 > 本文档供在 **Windows 真机**上执行的 agent 使用，作为「环境/浏览器方案」新机验收的唯一交接依据。
-> 交接方（macOS 侧）已在分支 `fix/environment-and-browser-detection` 完成代码修复、专项测试与本机真实只读实测；**Windows 新机实测通过前，不得发布 npm 1.0.9 或插件市场**。
+> 交接方（macOS 侧）已在分支 `fix/guided-environment-repair` 完成代码修复、专项测试与本机真实只读实测（含此前 `fix/environment-and-browser-detection` 的全部提交）；**Windows 新机实测通过前，不得发布 npm 1.0.9 或插件市场**。
 
 ---
 
@@ -14,7 +14,7 @@
 | 项 | 值 |
 |---|---|
 | 仓库 | https://github.com/zer0-lyz/dsh-ty-workbench |
-| 交接分支 | `fix/environment-and-browser-detection`（已推送 origin，领先 main 9 个提交） |
+| 交接分支 | `fix/guided-environment-repair`（本地提交，**尚未推送**；领先 main 13 个提交，HEAD `1a97837`） |
 | 基底 | `main`（`e0d1df9`） |
 | 包名 | `@zer0_y/dsh-ty-workbench`（factory id 必须与此一致） |
 | Node 要求 | ≥ 20（DSH 自带运行时即可） |
@@ -24,7 +24,7 @@
 git clone https://github.com/zer0-lyz/dsh-ty-workbench.git
 cd dsh-ty-workbench
 git fetch origin
-git checkout fix/environment-and-browser-detection
+git checkout fix/guided-environment-repair   # 若 origin 尚无此分支：交接方推送后再 checkout
 git status   # 必须干净（见下）
 ```
 
@@ -38,14 +38,14 @@ macOS 侧有**两个未提交 WIP**（`client.js` 的「58 城市目录在线化
 ## 2. 自检 / 回归入口（先跑，确认基线可用）
 
 ```bash
-node --test                  # 期望 283 项全过（283/283）
+node --test                  # 期望 303 项全过（303/303）；win32 下有少量用例按平台 skip（见第 3 节末）
 node scripts/check.mjs       # 期望「自检通过（路由 174 条、effect 3 段、内置技能 2 个）」
 node --check index.js        # 全量语法检查（可对每个改动文件逐个 --check）
 ```
 
-> 注意：`node --test` 在 Windows 首次跑可能因路径分隔符触发个别用例失败。**如实记录**：哪些用例失败、失败信息全文，这本身就是 Windows 验收要抓的差异信号，不要自行改测试去「放水」。
+> 注意：测试夹具已跨平台化（提交 `9711561`）：假 opencli 改为合法 npm shim 目录（`test-support/opencli-fake.mjs`），Windows 走 `opencliInvocation` 真实校验分支；export-cancel 用真实 Python。win32 下**按设计 skip** 的用例：`export-directory.test.js` 全部（产品对 `.cmd` 版 tycpv 按安全策略拒绝，无法构造跨平台假 CLI）、`opencli-discovery.test.js` 的 chmod/symlink 两例、`print-workflow.test.js` 两例。若出现 skip 清单**之外**的失败，**如实记录**用例名与失败信息全文，这本身就是 Windows 验收要抓的差异信号，不要自行改测试去「放水」。
 
-## 3. 交接分支做了什么（11 提交）
+## 3. 交接分支做了什么（13 提交，含下列 11 个 + `509b49f` 文档同步、`9711561` 测试跨平台、`1a97837` 浏览器配置可操作化）
 
 | 提交 | 内容 | 对 Windows 的关键影响 |
 |---|---|---|
@@ -59,6 +59,8 @@ node --check index.js        # 全量语法检查（可对每个改动文件逐�
 | `087560b` | bogus profile 快速失败（预检 profile-disconnected，<1s 拒绝） | 依赖 opencli daemon `/status` |
 | `19a0bc9` | 本交接文档 | — |
 | `f7f59bf` | 预检接入报告导出/写回 + 收益法通道（opencli-profile.js 共享模块；tysync 原实现迁入） | macOS 真机实测 bogus profile：报告 36ms / 收益法 26ms / 同步 26ms 干净拒绝（原挂 45s）；Windows 需复测 F 项 |
+| `9711561` | 测试夹具跨平台化（假 opencli = 合法 npm shim；export-cancel 用真实 Python；POSIX-only 用例 win32 skip） | Windows 上 `node --test` 可真实跑 spawn 路径；skip 清单见第 2 节 |
+| `1a97837` | 浏览器配置可操作化：profile 持久化 fail-closed、已连接 profile 列表可点选、`/env/fix/start|status` 异步修复（真实安装器进度、15 分钟超时、共享锁）、Settings 显式自检、DSH 新对话草稿入口 | 新增 I/J 两项待实测（见第 4 节末） |
 
 ## 4. Windows 待实测点（逐条，含代码定位）
 
@@ -117,6 +119,19 @@ node --check index.js        # 全量语法检查（可对每个改动文件逐�
 - **验什么**：在只有 `openpyxl`、缺 `python-docx`/`xlrd`/`fitz` 的 Windows 环境跑「一键修复」，确认它**不再**只验 openpyxl 就报成功，而是明确列出缺失模块并（可选）补装。
 - **预期**：修复后报告「缺哪些扫描模块」而非假成功；补装路径若因网络失败应如实报错不掩盖。
 
+### I. 浏览器 profile 可操作化（列表可点选 + fail-closed）
+
+- **代码**：`store.js`（`browserProfile` 持久化；配置文件损坏 → `browserProfileError`，`BROWSER_PROFILE_CONFIG_UNREADABLE`，**不**静默回落默认浏览器）、`browser-profile-options.js`（`browserOptionsFromStore` → report / sync / income 三通道）、`environment-diagnostics.js`（区分 profile list 成功为空 / 查询失败 / 未检测，不再显示「待配置」）、`client.js` Settings 区（picker 只列 `connected === true`，保留手填）。
+- **验什么**：Windows 上 `opencli profile list` 输出格式若与 macOS 不同（例如 Connected Browser Bridge 段落标记差异），设置页是否还能列出已连接 profile；把 `DSH_WORKBENCH_CONFIG` 对应配置文件手动写坏后，三条通道是否都拒绝并给出明确错误。
+- **预期**：有扩展连接时出现可点选项；配置损坏时 500/BROWSER_PROFILE_CONFIG_UNREADABLE 而非默默用默认浏览器。
+
+### J. 异步修复任务与真实进度（`/env/fix/start` + `/env/fix/status`）
+
+- **代码**：`index.js`（任务表、共享身份锁、15 分钟 abort、只允许 python/opencli 目标）、`client.js`（500ms 轮询、显示最近 8 条真实安装器事件、完成后自动复检）、`env-fix-task-route.test.js`（win32 分支用不存在的 `.exe` 走 `python-unavailable`）。
+- **验什么**：Windows 上点「一键修复」后页面进度是否来自真实 `pip` / `npm` 回传而非估算百分比；同时点两次是否被 409/锁拒绝；修复中关闭页面再进来状态是否还能查到；DSH 新对话入口是否只生成**未发送**草稿。
+- **预期**：进度文本是安装器原始输出片段；重复启动被拒；草稿不自动发送。
+
+## 5. 真实宿主验收（Windows 版，最小集）
 ## 5. 真实宿主验收（Windows 版，最小集）
 
 > 以下需在真实 DeepSeek Harness 桌面版 + 真实天源/浏览器登录态下做，不能用 mock。
@@ -127,6 +142,8 @@ node --check index.js        # 全量语法检查（可对每个改动文件逐�
 4. **bogus profile**：填不存在 profile → 触发 → 快速干净拒绝。
 5. **打开文件夹**：点开项目文件夹，窗口可见。
 6. **tycpv**：授权态三态正确；登录可用。
+7. **profile 列表与配置损坏**（I 项）：有连接时能点选；配置文件写坏后三条通道干净拒绝。
+8. **异步修复**（J 项）：真实进度可见、重复启动被拒、DSH 草稿不自动发送。
 
 ## 6. 报告产出（回传 macOS 侧的交接物）
 
