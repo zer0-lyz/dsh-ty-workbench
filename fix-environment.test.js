@@ -9,19 +9,16 @@ import { runEnvironmentFix } from './fix-environment.js';
 // 通过临时 HOME（隔离 ~/.dsh/workbench-venv 与 ~/.local/bin/~/.npm-global/bin）+ 空 PATH
 // + 不存在的 ComSpec / 强制基础解释器，让两条分支都走到可控的失败路径，全程无网络副作用。
 
+// Windows 上 os.homedir() 读 USERPROFILE（HOMEDRIVE+HOMEPATH 作回退），不读 HOME。
+// 只改 HOME 会让 VENV_DIR() 仍指向真实 ~/.dsh/workbench-venv，隔离形同虚设：
+// 一旦本机真有可用的 venv，fixPython 会直接走「已就绪」短路，用例就再也测不到 python-unavailable。
+const HOME_KEYS = ['HOME', 'USERPROFILE', 'HOMEDRIVE', 'HOMEPATH'];
+
 function isolateHome() {
   const home = mkdtempSync(join(tmpdir(), 'fixenv-home-'));
-  const old = {
-    HOME: process.env.HOME,
-    PATH: process.env.PATH,
-    DSH_HOME: process.env.DSH_HOME,
-    DSH_WORKBENCH_PYTHON: process.env.DSH_WORKBENCH_PYTHON,
-    WORKBENCH_PYTHON: process.env.WORKBENCH_PYTHON,
-    PYTHON: process.env.PYTHON,
-    DSH_WORKBENCH_BASE_PYTHON: process.env.DSH_WORKBENCH_BASE_PYTHON,
-    ComSpec: process.env.ComSpec,
-  };
-  process.env.HOME = home;
+  const old = { PATH: process.env.PATH, DSH_HOME: process.env.DSH_HOME, DSH_WORKBENCH_PYTHON: process.env.DSH_WORKBENCH_PYTHON, WORKBENCH_PYTHON: process.env.WORKBENCH_PYTHON, PYTHON: process.env.PYTHON, DSH_WORKBENCH_BASE_PYTHON: process.env.DSH_WORKBENCH_BASE_PYTHON, ComSpec: process.env.ComSpec };
+  for (const k of HOME_KEYS) old[k] = process.env[k];
+  for (const k of HOME_KEYS) process.env[k] = home;
   process.env.PATH = '';
   delete process.env.DSH_HOME;
   delete process.env.DSH_WORKBENCH_PYTHON;
@@ -32,7 +29,7 @@ function isolateHome() {
 }
 
 function restoreHome({ old, home }) {
-  for (const k of ['HOME', 'PATH', 'DSH_HOME', 'DSH_WORKBENCH_PYTHON', 'WORKBENCH_PYTHON', 'PYTHON', 'DSH_WORKBENCH_BASE_PYTHON', 'ComSpec']) {
+  for (const k of [...HOME_KEYS, 'PATH', 'DSH_HOME', 'DSH_WORKBENCH_PYTHON', 'WORKBENCH_PYTHON', 'PYTHON', 'DSH_WORKBENCH_BASE_PYTHON', 'ComSpec']) {
     if (old[k] === undefined) delete process.env[k]; else process.env[k] = old[k];
   }
   rmSync(home, { recursive: true, force: true });
