@@ -38,14 +38,14 @@ macOS 侧有**两个未提交 WIP**（`client.js` 的「58 城市目录在线化
 ## 2. 自检 / 回归入口（先跑，确认基线可用）
 
 ```bash
-node --test                  # 期望 278 项全过（278/278）
+node --test                  # 期望 283 项全过（283/283）
 node scripts/check.mjs       # 期望「自检通过（路由 174 条、effect 3 段、内置技能 2 个）」
 node --check index.js        # 全量语法检查（可对每个改动文件逐个 --check）
 ```
 
 > 注意：`node --test` 在 Windows 首次跑可能因路径分隔符触发个别用例失败。**如实记录**：哪些用例失败、失败信息全文，这本身就是 Windows 验收要抓的差异信号，不要自行改测试去「放水」。
 
-## 3. 交接分支做了什么（9 提交）
+## 3. 交接分支做了什么（11 提交）
 
 | 提交 | 内容 | 对 Windows 的关键影响 |
 |---|---|---|
@@ -57,6 +57,8 @@ node --check index.js        # 全量语法检查（可对每个改动文件逐�
 | `766a9ec` | 浏览器目标一致性 + 环境修复精准化（全依赖复检、tycpv 授权拆分） | tycpv `.cmd/.bat` 授权态拆分 |
 | `ef2bce8` | browser profile 专项测试（透传 + 拒绝降级语义） | 纯测试 |
 | `087560b` | bogus profile 快速失败（预检 profile-disconnected，<1s 拒绝） | 依赖 opencli daemon `/status` |
+| `19a0bc9` | 本交接文档 | — |
+| `f7f59bf` | 预检接入报告导出/写回 + 收益法通道（opencli-profile.js 共享模块；tysync 原实现迁入） | macOS 真机实测 bogus profile：报告 36ms / 收益法 26ms / 同步 26ms 干净拒绝（原挂 45s）；Windows 需复测 F 项 |
 
 ## 4. Windows 待实测点（逐条，含代码定位）
 
@@ -99,7 +101,7 @@ node --check index.js        # 全量语法检查（可对每个改动文件逐�
 ### F. 浏览器 profile 透传与预检（Windows 下 opencli profile 语义）
 
 - **代码**：`report-browser.js:29-38`（`--profile` 插在 `browser` 子命令前）、`tysync.js:108-133`（`profileConnectParams` 拒绝静默降级、`precheckProfileConnected` 快速失败）、`:820`（openSyncPage 先解析 profile 再建 bridge）。
-- **验什么**：Windows 上 opencli 是否同样支持 `--profile` 与 `/status?contextId=` 预检；指定一个存在的 profile 能否走通、指定不存在的 profile 是否 <1s 干净拒绝（而非挂 45s 或静默退回默认浏览器）。
+- **验什么**：Windows 上 opencli 是否同样支持 `--profile` 与 `/status?contextId=` 预检；指定一个存在的 profile 能否走通、指定不存在的 profile 是否 <1s 干净拒绝（而非挂 45s 或静默退回默认浏览器）。三条通道都要测：报告导出/写回（report-browser.js → ensureBound/openTyHost 入口）、收益法（income-browser.js → runIncomeCommand 入口）、同步（tysync.js → profileConnectParams），共享预检逻辑在 `opencli-profile.js`（assertProfileConnected / profileConnectParams）。
 - **怎么验**：设置页选 profile → 触发一次报告写回/同步；再填一个不存在的 profile → 触发，看是否快速报「浏览器未连接/不存在，已停止（不会改用默认浏览器）」。
 - **预期**：存在→走通；不存在→快速干净拒绝。
 
